@@ -9,7 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api.client import SolarManagerClient, SolarManagerApiError
+from .api.client import SolarManagerClient, SolarManagerApiError, today_range
 from .const import (
     DOMAIN,
     SCAN_INTERVAL_REALTIME,
@@ -54,14 +54,21 @@ class SolarManagerStatisticsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.client = client
 
     async def _async_update_data(self) -> dict[str, Any]:
+        # One day range for both requests, so a poll around midnight cannot
+        # mix values of two different days. "_day" tags the values with the
+        # local day they belong to (used by the counter guard in sensor.py).
+        day_range = today_range()
         try:
-            stats = await self.client.get_statistics()
+            stats = await self.client.get_statistics(day_range)
         except SolarManagerApiError as err:
             raise UpdateFailed(f"Statistics error: {err}") from err
+        if not isinstance(stats, dict):
+            raise UpdateFailed(f"Unexpected statistics format: {type(stats).__name__}")
+        stats["_day"] = day_range.day
 
         # Augment with daily energy breakdown (import/export/battery) from v3 range endpoint
         try:
-            daily = await self.client.get_daily_energy()
+            daily = await self.client.get_daily_energy(day_range)
             stats["gridPurchase"] = daily.get("iWh", 0.0)
             stats["gridFeedIn"] = daily.get("eWh", 0.0)
             stats["batteryDischarged"] = daily.get("bdWh", 0.0)

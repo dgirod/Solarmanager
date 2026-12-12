@@ -76,7 +76,7 @@ You will need:
 | Self Consumption Rate | % of solar used directly | % |
 | Autarchy Degree | % of consumption from solar | % |
 
-The daily counters reset at **local midnight**. Costs and feed-in compensation are not provided by the Solar Manager API; set a fixed price in the Home Assistant Energy dashboard instead.
+The daily counters reset at **local midnight**. Within a day they never decrease: if the API returns a lower value (incomplete data, a temporary `0`), the last value is kept, so the Energy Dashboard cannot count energy twice. Each counter carries a `counter_date` attribute with the day its value belongs to; the value survives a Home Assistant restart. Costs and feed-in compensation are not provided by the Solar Manager API; set a fixed price in the Home Assistant Energy dashboard instead.
 
 ### Forecast (updated every 30 min)
 
