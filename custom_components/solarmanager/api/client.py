@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from typing import Any
 
 import aiohttp
@@ -13,16 +14,26 @@ from ..const import API_BASE_URL
 _LOGGER = logging.getLogger(__name__)
 
 
-def _today_range() -> tuple[str, str]:
-    """Return (from, to) of the current *local* day as UTC ISO strings.
+@dataclass(frozen=True)
+class DayRange:
+    """The current local day as sent to the API."""
+
+    day: date        # local calendar day the values belong to
+    from_str: str    # local midnight, as UTC ISO string
+    to_str: str      # now, as UTC ISO string
+
+
+def today_range() -> DayRange:
+    """Return the current *local* day as UTC ISO strings, plus its date.
 
     The day starts at local midnight (Home Assistant time zone), not at
     midnight UTC. Otherwise all daily counters reset at 01:00/02:00 local time.
     """
     now = datetime.now(timezone.utc)
-    start = dt_util.start_of_local_day().astimezone(timezone.utc)
+    start_local = dt_util.start_of_local_day()
+    start = start_local.astimezone(timezone.utc)
     fmt = "%Y-%m-%dT%H:%M:%S.000Z"
-    return start.strftime(fmt), now.strftime(fmt)
+    return DayRange(start_local.date(), start.strftime(fmt), now.strftime(fmt))
 
 
 class SolarManagerApiError(Exception):
@@ -53,12 +64,12 @@ class SolarManagerClient:
         """Real-time gateway data: PV, consumption, battery, grid."""
         return await self._get(f"/v1/stream/gateway/{self._smid}")
 
-    async def get_statistics(self) -> dict[str, Any]:
+    async def get_statistics(self, day_range: DayRange | None = None) -> dict[str, Any]:
         """Today's energy statistics (requires accuracy + date range)."""
-        from_str, to_str = _today_range()
+        rng = day_range or today_range()
         return await self._get(
             f"/v1/statistics/gateways/{self._smid}",
-            params={"accuracy": "low", "from": from_str, "to": to_str},
+            params={"accuracy": "low", "from": rng.from_str, "to": rng.to_str},
         )
 
     async def get_forecast(self) -> dict[str, Any]:
@@ -84,7 +95,7 @@ class SolarManagerClient:
         """Real-time data for a specific sensor/device."""
         return await self._get(f"/v1/stream/sensor/{self._smid}/{sensor_id}")
 
-    async def get_daily_energy(self) -> dict[str, Any]:
+    async def get_daily_energy(self, day_range: DayRange | None = None) -> dict[str, Any]:
         """Today's energy breakdown: grid import, export, battery charge/discharge (Wh).
 
         Uses the /v3/users/{smId}/data/range endpoint with hourly intervals and
@@ -96,10 +107,10 @@ class SolarManagerClient:
           - bdWh : total battery discharge energy (Batteriebezug)
           - bcWh : total battery charge energy
         """
-        from_str, to_str = _today_range()
+        rng = day_range or today_range()
         result = await self._get(
             f"/v3/users/{self._smid}/data/range",
-            params={"from": from_str, "to": to_str, "interval": "3600"},
+            params={"from": rng.from_str, "to": rng.to_str, "interval": "3600"},
         )
         # The endpoint may return a list directly or an object with a "data" key
         records = result if isinstance(result, list) else result.get("data", [])

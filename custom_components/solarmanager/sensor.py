@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -21,9 +22,11 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
+from .counter_guard import guard_daily_counter
 from .coordinator import (
     SolarManagerForecastCoordinator,
     SolarManagerRealtimeCoordinator,
@@ -481,8 +484,17 @@ class SolarManagerRealtimeSensor(SolarManagerBaseEntity):
 # Statistics sensors
 # ---------------------------------------------------------------------------
 
-class SolarManagerStatisticsSensor(SolarManagerBaseEntity):
-    """Sensor reading values from the daily statistics endpoint."""
+ATTR_COUNTER_DATE = "counter_date"
+
+
+class SolarManagerStatisticsSensor(SolarManagerBaseEntity, RestoreEntity):
+    """Sensor reading values from the daily statistics endpoint.
+
+    Daily energy counters (``total_increasing``) are passed through
+    ``guard_daily_counter``: they only reset when a new local day starts and
+    never drop within a day, so a bad API answer cannot be counted twice in
+    the Energy Dashboard. The last value and its day survive a restart.
+    """
 
     def __init__(
         self,
@@ -493,11 +505,51 @@ class SolarManagerStatisticsSensor(SolarManagerBaseEntity):
     ) -> None:
         super().__init__(coordinator, description, device_info, entry_id)
         self._key = description.key
+        self._guarded = description.state_class == SensorStateClass.TOTAL_INCREASING
+        self._last_value: float | None = None
+        self._last_day: date | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last guarded value, then take the first reading."""
+        await super().async_added_to_hass()
+        if self._guarded and (last := await self.async_get_last_state()) is not None:
+            try:
+                self._last_value = float(last.state)
+                self._last_day = date.fromisoformat(
+                    str(last.attributes.get(ATTR_COUNTER_DATE))
+                )
+            except (TypeError, ValueError):
+                self._last_value = None
+                self._last_day = None
+        self._update_value()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._update_value()
+        self.async_write_ha_state()
+
+    def _update_value(self) -> None:
+        data: dict = self.coordinator.data or {}
+        raw = data.get(self._key)
+        if not self._guarded:
+            self._attr_native_value = raw
+            return
+
+        result = guard_daily_counter(raw, data.get("_day"), self._last_value, self._last_day)
+        if result.held and raw is not None:
+            _LOGGER.debug(
+                "%s: ignored implausible value %s for %s, keeping %s",
+                self.entity_id, raw, data.get("_day"), result.value,
+            )
+        self._last_value = result.value
+        self._last_day = result.day
+        self._attr_native_value = result.value
 
     @property
-    def native_value(self):
-        data: dict = self.coordinator.data or {}
-        return data.get(self._key)
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        if not self._guarded or self._last_day is None:
+            return None
+        return {ATTR_COUNTER_DATE: self._last_day.isoformat()}
 
 
 # ---------------------------------------------------------------------------
