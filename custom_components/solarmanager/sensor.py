@@ -15,24 +15,40 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     PERCENTAGE,
+    UnitOfElectricCurrent,
     UnitOfEnergy,
     UnitOfPower,
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
-from .counter_guard import guard_daily_counter
+from .const import (
+    DOMAIN,
+    TYPE_APPLIANCE,
+    TYPE_BATTERY,
+    TYPE_CAR_CHARGER,
+    TYPE_CAR_CHARGING_SYSTEM,
+    TYPE_HEAT_PUMP,
+    TYPE_INVERTER,
+    TYPE_SMART_METER,
+    TYPE_SMART_PLUG,
+    TYPE_SWITCH,
+    TYPE_V2X,
+    TYPE_WATER_HEATER,
+)
+from .counter_guard import guard_daily_counter, guard_lifetime_counter
 from .coordinator import (
     SolarManagerForecastCoordinator,
     SolarManagerRealtimeCoordinator,
     SolarManagerSensorCoordinator,
     SolarManagerStatisticsCoordinator,
+    SolarManagerTariffCoordinator,
 )
+from .helpers import device_info, gateway_device_info, live_values
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -241,6 +257,28 @@ FORECAST_SENSOR_DESCRIPTIONS: tuple[SolarManagerSensorDescription, ...] = (
 
 
 # ---------------------------------------------------------------------------
+# Tariff sensor descriptions
+# ---------------------------------------------------------------------------
+
+TARIFF_SENSOR_DESCRIPTIONS: tuple[SolarManagerSensorDescription, ...] = (
+    SolarManagerSensorDescription(
+        key="tariff_purchase",
+        name="Purchase Tariff",
+        icon="mdi:cash-minus",
+        value_path="purchase",
+        suggested_display_precision=4,
+    ),
+    SolarManagerSensorDescription(
+        key="tariff_feed_in",
+        name="Feed-in Tariff",
+        icon="mdi:cash-plus",
+        value_path="feed_in",
+        suggested_display_precision=4,
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
 # Platform setup
 # ---------------------------------------------------------------------------
 
@@ -253,16 +291,10 @@ async def async_setup_entry(
     statistics_coord: SolarManagerStatisticsCoordinator = data["statistics"]
     forecast_coord: SolarManagerForecastCoordinator = data["forecast"]
     sensor_coord: SolarManagerSensorCoordinator = data["sensors"]
+    tariff_coord: SolarManagerTariffCoordinator = data["tariff"]
 
     smid: str = data["smid"]
-
-    device_info = DeviceInfo(
-        identifiers={(DOMAIN, entry.entry_id)},
-        name=f"Solar Manager {smid}",
-        manufacturer="Solar Manager AG",
-        model="Solar Manager Gateway",
-        configuration_url="https://solarmanager.ch",
-    )
+    device_info = gateway_device_info(entry.entry_id, smid)
 
     entities: list[SensorEntity] = []
 
@@ -284,122 +316,156 @@ async def async_setup_entry(
             SolarManagerForecastSensor(forecast_coord, desc, device_info, entry.entry_id)
         )
 
-    # Per-device sensors (dynamic, built from sensor coordinator data)
-    sensor_entities = _build_device_sensor_entities(sensor_coord, entry.entry_id, smid)
-    entities.extend(sensor_entities)
+    # Tariff sensors (price per kWh, usable in the Energy Dashboard)
+    currency = hass.config.currency
+    for desc in TARIFF_SENSOR_DESCRIPTIONS:
+        entities.append(
+            SolarManagerTariffSensor(tariff_coord, desc, device_info, entry.entry_id, currency)
+        )
+
+    # Per-device sensors
+    entities.extend(
+        _build_device_sensor_entities(realtime_coord, sensor_coord, entry.entry_id)
+    )
 
     async_add_entities(entities)
 
 
+# Lifetime counter names per device type: field -> (name, icon)
+_TOTAL_NAMES: dict[str, dict[str, tuple[str, str]]] = {
+    TYPE_INVERTER: {
+        "iWhTotal": ("Total Consumption", "mdi:counter"),
+        "eWhTotal": ("Total Production", "mdi:solar-power"),
+    },
+    TYPE_SMART_METER: {
+        "iWhTotal": ("Total Grid Import", "mdi:transmission-tower-import"),
+        "eWhTotal": ("Total Grid Export", "mdi:transmission-tower-export"),
+    },
+    TYPE_BATTERY: {
+        "iWhTotal": ("Total Charged", "mdi:battery-plus"),
+        "eWhTotal": ("Total Discharged", "mdi:battery-minus"),
+    },
+}
+_DEFAULT_TOTAL_NAMES = {
+    "iWhTotal": ("Total Energy Consumed", "mdi:counter"),
+    "eWhTotal": ("Total Energy Delivered", "mdi:counter"),
+}
+
+# Device types that report a power value
+_POWER_TYPES = {
+    TYPE_INVERTER, TYPE_SMART_METER, TYPE_BATTERY, TYPE_CAR_CHARGER,
+    TYPE_CAR_CHARGING_SYSTEM, TYPE_HEAT_PUMP, TYPE_WATER_HEATER,
+    TYPE_SMART_PLUG, TYPE_SWITCH, TYPE_V2X,
+}
+
+
+def _valid_counter(value: Any) -> bool:
+    try:
+        return value is not None and float(value) >= 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _build_device_sensor_entities(
-    coord: SolarManagerSensorCoordinator,
+    realtime: SolarManagerRealtimeCoordinator,
+    devices_coord: SolarManagerSensorCoordinator,
     entry_id: str,
-    smid: str,
 ) -> list[SensorEntity]:
-    """Build sensor entities from the per-device sensor data returned at startup."""
+    """Build per-device sensors from the device list and the live stream.
+
+    unique_ids keep the scheme of earlier versions (``{deviceId}_{field}``,
+    power as ``{deviceId}_currentPower``) so the history is kept.
+    """
     entities: list[SensorEntity] = []
-    sensor_data = coord.data or []
 
-    for sensor in sensor_data:
-        sensor_id = sensor.get("_id") or sensor.get("id", "")
-        sensor_name = sensor.get("name") or sensor.get("type", sensor_id)
-        sensor_type = sensor.get("type", "").lower()
+    for device in devices_coord.data or []:
+        dev_id = device["_id"]
+        dev_type = device["type"]
+        live = live_values(realtime.data, dev_id)
+        info = device_info(entry_id, device)
 
-        device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"{entry_id}_{sensor_id}")},
-            name=sensor_name,
-            manufacturer="Solar Manager AG",
-            model=sensor.get("type", "Device"),
-        )
-
-        # Power sensor — almost all devices have currentPower
-        if "currentPower" in sensor or sensor_type in (
-            "inverter", "battery", "heatpump", "ev_charger", "smart_plug",
-            "water_heater", "consumption_meter", "pv_string",
-        ) or "ladestation" in sensor_type or "charging" in sensor_type:
+        def add(field: str, uid_field: str, desc: SolarManagerSensorDescription, cls=None) -> None:
             entities.append(
-                SolarManagerDevicePowerSensor(
-                    coord, sensor_id, "currentPower",
-                    SolarManagerSensorDescription(
-                        key=f"{sensor_id}_power",
-                        name=f"{sensor_name} Power",
-                        native_unit_of_measurement=UnitOfPower.WATT,
-                        device_class=SensorDeviceClass.POWER,
-                        state_class=SensorStateClass.MEASUREMENT,
-                        icon="mdi:lightning-bolt",
-                    ),
-                    device_info,
-                )
+                (cls or SolarManagerDeviceSensor)(realtime, dev_id, field, uid_field, desc, info)
             )
 
-        # Energy today
-        if "energyToday" in sensor:
-            entities.append(
-                SolarManagerDevicePowerSensor(
-                    coord, sensor_id, "energyToday",
-                    SolarManagerSensorDescription(
-                        key=f"{sensor_id}_energy_today",
-                        name=f"{sensor_name} Energy Today",
-                        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-                        device_class=SensorDeviceClass.ENERGY,
-                        state_class=SensorStateClass.TOTAL_INCREASING,
-                        icon="mdi:counter",
-                    ),
-                    device_info,
-                )
-            )
+        if "power" in live or dev_type in _POWER_TYPES:
+            add("power", "currentPower", SolarManagerSensorDescription(
+                key=f"{dev_id}_power",
+                name="Power",
+                native_unit_of_measurement=UnitOfPower.WATT,
+                device_class=SensorDeviceClass.POWER,
+                state_class=SensorStateClass.MEASUREMENT,
+                icon="mdi:lightning-bolt",
+            ))
 
-        # Battery state of charge
-        if "SOC" in sensor or "soc" in sensor:
-            soc_key = "SOC" if "SOC" in sensor else "soc"
-            entities.append(
-                SolarManagerDevicePowerSensor(
-                    coord, sensor_id, soc_key,
-                    SolarManagerSensorDescription(
-                        key=f"{sensor_id}_soc",
-                        name=f"{sensor_name} State of Charge",
-                        native_unit_of_measurement=PERCENTAGE,
-                        device_class=SensorDeviceClass.BATTERY,
-                        state_class=SensorStateClass.MEASUREMENT,
-                        icon="mdi:battery",
-                    ),
-                    device_info,
-                )
-            )
+        if "soc" in live or dev_type == TYPE_BATTERY:
+            add("soc", "soc", SolarManagerSensorDescription(
+                key=f"{dev_id}_soc",
+                name="State of Charge",
+                native_unit_of_measurement=PERCENTAGE,
+                device_class=SensorDeviceClass.BATTERY,
+                state_class=SensorStateClass.MEASUREMENT,
+            ))
 
-        # Water / heat temperature
-        if "currentWaterTemp" in sensor:
-            entities.append(
-                SolarManagerDevicePowerSensor(
-                    coord, sensor_id, "currentWaterTemp",
-                    SolarManagerSensorDescription(
-                        key=f"{sensor_id}_temperature",
-                        name=f"{sensor_name} Temperature",
-                        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-                        device_class=SensorDeviceClass.TEMPERATURE,
-                        state_class=SensorStateClass.MEASUREMENT,
-                        icon="mdi:thermometer",
-                    ),
-                    device_info,
-                )
-            )
+        names = _TOTAL_NAMES.get(dev_type, _DEFAULT_TOTAL_NAMES)
+        for field in ("iWhTotal", "eWhTotal"):
+            if not _valid_counter(live.get(field)):
+                continue  # -1 = not available for this device
+            name, icon = names.get(field, _DEFAULT_TOTAL_NAMES[field])
+            if dev_type == TYPE_CAR_CHARGER and field == "iWhTotal":
+                name, icon = "Total Charged", "mdi:ev-station"
+            add(field, field, SolarManagerSensorDescription(
+                key=f"{dev_id}_{field}",
+                name=name,
+                native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+                suggested_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+                device_class=SensorDeviceClass.ENERGY,
+                state_class=SensorStateClass.TOTAL_INCREASING,
+                icon=icon,
+            ), SolarManagerLifetimeCounterSensor)
 
-        # Consumed last 24h
-        if "consumedForLast24h" in sensor:
-            entities.append(
-                SolarManagerDevicePowerSensor(
-                    coord, sensor_id, "consumedForLast24h",
-                    SolarManagerSensorDescription(
-                        key=f"{sensor_id}_consumed_24h",
-                        name=f"{sensor_name} Consumed (24h)",
-                        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
-                        device_class=SensorDeviceClass.ENERGY,
-                        state_class=SensorStateClass.MEASUREMENT,
-                        icon="mdi:chart-bar",
-                    ),
-                    device_info,
-                )
-            )
+        if "temperature" in live:
+            add("temperature", "currentWaterTemp", SolarManagerSensorDescription(
+                key=f"{dev_id}_temperature",
+                name="Temperature",
+                native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+                device_class=SensorDeviceClass.TEMPERATURE,
+                state_class=SensorStateClass.MEASUREMENT,
+            ))
+
+        if "targetCurrent" in live:
+            add("targetCurrent", "targetCurrent", SolarManagerSensorDescription(
+                key=f"{dev_id}_target_current",
+                name="Target Current",
+                native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+                device_class=SensorDeviceClass.CURRENT,
+                state_class=SensorStateClass.MEASUREMENT,
+                icon="mdi:current-ac",
+            ))
+
+        if "targetPhases" in live:
+            add("targetPhases", "targetPhases", SolarManagerSensorDescription(
+                key=f"{dev_id}_target_phases",
+                name="Target Phases",
+                state_class=SensorStateClass.MEASUREMENT,
+                icon="mdi:sine-wave",
+            ))
+
+        if dev_type == TYPE_APPLIANCE:
+            entities.append(SolarManagerApplianceSensor(
+                devices_coord, dev_id, "homeApplianceStatus",
+                SolarManagerSensorDescription(
+                    key=f"{dev_id}_status", name="Status", icon="mdi:dishwasher",
+                ), info,
+            ))
+            entities.append(SolarManagerApplianceSensor(
+                devices_coord, dev_id, "remainingTime",
+                SolarManagerSensorDescription(
+                    key=f"{dev_id}_remaining_time", name="Remaining Time",
+                    icon="mdi:timer-outline",
+                ), info,
+            ))
 
     return entities
 
@@ -586,40 +652,141 @@ class SolarManagerForecastSensor(SolarManagerBaseEntity):
 
 
 # ---------------------------------------------------------------------------
-# Per-device sensors (dynamic)
+# Tariff sensors
 # ---------------------------------------------------------------------------
 
-class SolarManagerDevicePowerSensor(CoordinatorEntity, SensorEntity):
-    """Sensor for a specific field on a specific device."""
+class SolarManagerTariffSensor(SolarManagerBaseEntity):
+    """Current purchase or feed-in price in <currency>/kWh.
+
+    The API states prices in the currency's minor unit (29.68 = 29.68 Rp.),
+    the sensor reports CHF/kWh (0.2968) so the Energy Dashboard can use it.
+    """
+
+    def __init__(
+        self,
+        coordinator: SolarManagerTariffCoordinator,
+        description: SolarManagerSensorDescription,
+        device_info: DeviceInfo,
+        entry_id: str,
+        currency: str,
+    ) -> None:
+        super().__init__(coordinator, description, device_info, entry_id)
+        self._attr_native_unit_of_measurement = f"{currency}/kWh"
+
+    def _entry(self) -> tuple[float | None, dict[str, Any]]:
+        data = self.coordinator.data or {}
+        value = data.get(self.entity_description.value_path)
+        if isinstance(value, (tuple, list)) and len(value) == 2:
+            return value[0], value[1]
+        return None, {}
+
+    @property
+    def native_value(self) -> float | None:
+        price, _ = self._entry()
+        return None if price is None else round(price / 100, 6)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        price, attrs = self._entry()
+        if not attrs:
+            return None
+        return {**attrs, "price_minor_unit_per_kwh": price}
+
+
+# ---------------------------------------------------------------------------
+# Per-device sensors
+# ---------------------------------------------------------------------------
+
+class SolarManagerDeviceSensor(CoordinatorEntity, SensorEntity):
+    """One live value of one device, read from the v3 data stream."""
+
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: SolarManagerRealtimeCoordinator,
+        device_id: str,
+        field: str,
+        uid_field: str,
+        description: SolarManagerSensorDescription,
+        device_info: DeviceInfo,
+    ) -> None:
+        super().__init__(coordinator)
+        self.entity_description = description
+        self._device_id = device_id
+        self._field = field
+        self._device_info = device_info
+        # Same scheme as before 1.1.0, so the recorded history is kept.
+        self._attr_unique_id = f"{device_id}_{uid_field}"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return self._device_info
+
+    def _live(self) -> dict[str, Any]:
+        return live_values(self.coordinator.data, self._device_id)
+
+    @property
+    def native_value(self):
+        return self._live().get(self._field)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        live = self._live()
+        attrs = {k: live[k] for k in ("signal", "activeDevice") if k in live}
+        return attrs or None
+
+
+class SolarManagerLifetimeCounterSensor(SolarManagerDeviceSensor, RestoreEntity):
+    """Lifetime energy counter (``iWhTotal``/``eWhTotal``, Wh).
+
+    Never decreases: a missing value, ``-1`` or a lower reading keeps the
+    last value, so the Energy Dashboard cannot count energy twice.
+    """
+
+    _last: float | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_state()) is not None:
+            try:
+                self._last = float(last.state)
+            except (TypeError, ValueError):
+                self._last = None
+
+    @property
+    def native_value(self) -> float | None:
+        self._last = guard_lifetime_counter(self._live().get(self._field), self._last)
+        return self._last
+
+
+class SolarManagerApplianceSensor(CoordinatorEntity, SensorEntity):
+    """Appliance status (only available from the v1 per-device stream)."""
 
     _attr_has_entity_name = True
 
     def __init__(
         self,
         coordinator: SolarManagerSensorCoordinator,
-        sensor_id: str,
+        device_id: str,
         field: str,
         description: SolarManagerSensorDescription,
         device_info: DeviceInfo,
     ) -> None:
         super().__init__(coordinator)
         self.entity_description = description
-        self._sensor_id = sensor_id
+        self._device_id = device_id
         self._field = field
         self._device_info = device_info
-        self._attr_unique_id = f"{sensor_id}_{field}"
+        self._attr_unique_id = f"{device_id}_{field}"
 
     @property
     def device_info(self) -> DeviceInfo:
         return self._device_info
 
-    def _get_sensor_data(self) -> dict:
-        for s in (self.coordinator.data or []):
-            sid = s.get("_id") or s.get("id", "")
-            if sid == self._sensor_id:
-                return s
-        return {}
-
     @property
     def native_value(self):
-        return self._get_sensor_data().get(self._field)
+        for device in self.coordinator.data or []:
+            if device["_id"] == self._device_id:
+                return (device.get("status") or {}).get(self._field)
+        return None

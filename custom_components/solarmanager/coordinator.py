@@ -10,8 +10,15 @@ from homeassistant.util import dt as dt_util
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api.client import SolarManagerClient, SolarManagerApiError, today_range
+from .data import (
+    current_tariff,
+    parse_v1_gateway_stream,
+    parse_v3_stream,
+    sanitize_device,
+)
 from .const import (
     DOMAIN,
+    TYPE_APPLIANCE,
     SCAN_INTERVAL_REALTIME,
     SCAN_INTERVAL_STATISTICS,
     SCAN_INTERVAL_FORECAST,
@@ -23,7 +30,12 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class SolarManagerRealtimeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Coordinator for real-time gateway data (10 second updates)."""
+    """Coordinator for real-time data (10 second updates).
+
+    Reads ``/v3/users/{smId}/data/stream``: gateway totals and, under
+    ``devices``, the live values of every device (power, soc, mode, ...).
+    Falls back to the deprecated v1 gateway stream if v3 fails.
+    """
 
     def __init__(self, hass: HomeAssistant, client: SolarManagerClient) -> None:
         super().__init__(
@@ -36,9 +48,20 @@ class SolarManagerRealtimeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            return await self.client.get_gateway_stream()
+            raw = await self.client.get_data_stream()
+            if isinstance(raw, dict):
+                return parse_v3_stream(raw)
+            v3_error: Exception = TypeError(f"unexpected format {type(raw).__name__}")
         except SolarManagerApiError as err:
-            raise UpdateFailed(f"Gateway stream error: {err}") from err
+            v3_error = err
+        _LOGGER.debug("v3 data stream failed (%s), trying v1 gateway stream", v3_error)
+        try:
+            raw = await self.client.get_gateway_stream()
+        except SolarManagerApiError as err:
+            raise UpdateFailed(f"Data stream error: {v3_error}; v1 fallback: {err}") from err
+        if not isinstance(raw, dict):
+            raise UpdateFailed(f"Data stream error: {v3_error}")
+        return parse_v1_gateway_stream(raw)
 
 
 class SolarManagerStatisticsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -193,7 +216,13 @@ def parse_forecast(raw: Any) -> dict[str, Any]:
 
 
 class SolarManagerTariffCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Coordinator for energy tariff data (15 minute updates)."""
+    """Coordinator for purchase and feed-in tariffs (15 minute updates).
+
+    Returns ``{"purchase": (price, attrs), "feed_in": (price, attrs)}`` with
+    prices per kWh in the API unit (Rp./ct.). Dynamic prices are only
+    requested when the tariff type is ``dynamic``; otherwise the API answers
+    HTTP 400 ("User do not have dynamic prices").
+    """
 
     def __init__(self, hass: HomeAssistant, client: SolarManagerClient) -> None:
         super().__init__(
@@ -206,23 +235,38 @@ class SolarManagerTariffCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            data = await self.client.get_tariff()
-            try:
-                dynamic = await self.client.get_tariff_dynamic()
-                data["dynamic"] = dynamic
-            except SolarManagerApiError:
-                data["dynamic"] = {}
-            return data
+            tariffs = await self.client.get_tariffs()
         except SolarManagerApiError as err:
             _LOGGER.warning("Tariff data not available: %s", err)
             return {}
+        if not isinstance(tariffs, dict):
+            return {}
+
+        now = dt_util.now()
+        result: dict[str, Any] = {}
+        for key, api_key, dyn_type in (
+            ("purchase", "purchase", "purchase"),
+            ("feed_in", "feedIn", "feed-in"),
+        ):
+            block = tariffs.get(api_key)
+            dynamic = None
+            if isinstance(block, dict) and block.get("tariffType") == "dynamic":
+                try:
+                    dynamic = await self.client.get_tariff_dynamic(dyn_type)
+                except SolarManagerApiError as err:
+                    _LOGGER.debug("No dynamic %s prices: %s", dyn_type, err)
+            result[key] = current_tariff(block, now, dynamic)
+        return result
 
 
 class SolarManagerSensorCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
-    """Coordinator for individual sensor/device data (30 second updates).
+    """Coordinator for the device list (60 second updates).
 
-    First fetches the sensor list, then retrieves stream data for each sensor.
-    Results are stored as a list of dicts with sensor info + current values merged.
+    Returns one sanitised entry per device (id, type, name, model and the
+    safe part of its configuration, see ``data.sanitize_device``). Live
+    values come from the realtime coordinator. Appliances additionally get
+    ``status`` with ``homeApplianceStatus``/``remainingTime``, which only the
+    v1 per-device stream provides.
     """
 
     def __init__(self, hass: HomeAssistant, client: SolarManagerClient) -> None:
@@ -233,26 +277,41 @@ class SolarManagerSensorCoordinator(DataUpdateCoordinator[list[dict[str, Any]]])
             update_interval=timedelta(seconds=SCAN_INTERVAL_SENSORS),
         )
         self.client = client
-        self._sensor_ids: list[str] = []
+        # True once a device list was fetched successfully (used to decide
+        # whether stale registry entries may be cleaned up).
+        self.loaded = False
 
     async def _async_update_data(self) -> list[dict[str, Any]]:
         try:
-            sensors = await self.client.get_sensors()
+            raw_devices = await self.client.get_devices()
         except SolarManagerApiError as err:
-            _LOGGER.warning("Could not fetch sensor list: %s", err)
-            return []
-
-        results: list[dict[str, Any]] = []
-        for sensor in sensors:
-            sensor_id = sensor.get("_id") or sensor.get("id", "")
-            if not sensor_id:
-                continue
-            enriched = dict(sensor)
+            _LOGGER.debug("v3 device list failed (%s), trying v1", err)
             try:
-                stream = await self.client.get_sensor_stream(sensor_id)
-                enriched.update(stream)
-            except SolarManagerApiError as err:
-                _LOGGER.debug("Could not fetch stream for sensor %s: %s", sensor_id, err)
-            results.append(enriched)
+                raw_devices = await self.client.get_sensors()
+            except SolarManagerApiError as err2:
+                _LOGGER.warning("Could not fetch device list: %s", err2)
+                return self.data or []
 
-        return results
+        devices: list[dict[str, Any]] = []
+        for raw in raw_devices or []:
+            if not isinstance(raw, dict):
+                continue
+            device = sanitize_device(raw)
+            if device is None:
+                continue
+            if device["type"] == TYPE_APPLIANCE:
+                try:
+                    stream = await self.client.get_sensor_stream(device["_id"])
+                    values = stream.get("data") if isinstance(stream, dict) else None
+                    if isinstance(values, dict):
+                        device["status"] = {
+                            k: values.get(k)
+                            for k in ("homeApplianceStatus", "remainingTime", "activeDevice", "signal")
+                            if k in values
+                        }
+                except SolarManagerApiError as err:
+                    _LOGGER.debug("No appliance status for %s: %s", device["_id"], err)
+            devices.append(device)
+
+        self.loaded = True
+        return devices

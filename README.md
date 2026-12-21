@@ -14,8 +14,9 @@ Home Assistant integration for the **Solar Manager** smart energy management sys
 - Real-time data updated every **10 seconds**
 - Daily energy statistics updated every **5 minutes**
 - PV production forecast for today and tomorrow
-- Per-device sensors (inverter, battery, heat pump, EV charger, V2X, smart plugs, water heater)
-- **Control entities**: set operating modes for battery, inverter, heat pump, EV charger, water heater
+- Per-device sensors (inverter, smart meter, battery, EV charger, appliances, heat pump, V2X, smart plugs, water heater)
+- Purchase and feed-in tariff sensors
+- **Control entities**: set operating modes for battery, EV charger, heat pump, water heater, V2X; inverter power limit
 - **Smart plug and switch** control
 - Full **Energy Dashboard** integration
 - German and English translations
@@ -76,7 +77,7 @@ You will need:
 | Self Consumption Rate | % of solar used directly | % |
 | Autarchy Degree | % of consumption from solar | % |
 
-The daily counters reset at **local midnight**. Within a day they never decrease: if the API returns a lower value (incomplete data, a temporary `0`), the last value is kept, so the Energy Dashboard cannot count energy twice. Each counter carries a `counter_date` attribute with the day its value belongs to; the value survives a Home Assistant restart. Costs and feed-in compensation are not provided by the Solar Manager API; set a fixed price in the Home Assistant Energy dashboard instead.
+The daily counters reset at **local midnight**. Within a day they never decrease: if the API returns a lower value (incomplete data, a temporary `0`), the last value is kept, so the Energy Dashboard cannot count energy twice. Each counter carries a `counter_date` attribute with the day its value belongs to; the value survives a Home Assistant restart.
 
 ### Forecast (updated every 30 min)
 
@@ -85,36 +86,49 @@ The daily counters reset at **local midnight**. Within a day they never decrease
 | PV Forecast Today | Expected production today | Wh |
 | PV Forecast Tomorrow | Expected production tomorrow | Wh |
 
-### Device-specific (dynamic, updated every 30 s)
+### Tariffs (updated every 15 min)
 
-Sensors are automatically created for each device registered in your Solar Manager gateway:
-- **Inverter**: power, voltage, frequency
-- **Battery**: power, voltage, current, temperature, SoC
-- **Heat pump**: power, temperature
-- **EV charger**: power, session energy, status
-- **V2X charger**: power, vehicle SoC
-- **Smart plug**: power, energy, switch state
-- **Water heater**: temperature, power
-- **Consumption meter**: power, energy
+| Sensor | Description | Unit |
+|--------|-------------|------|
+| Purchase Tariff | Current grid purchase price | CHF/kWh |
+| Feed-in Tariff | Current feed-in compensation | CHF/kWh |
+
+Read from `/v3/users/{smId}/tariffs`. Single and variable (high/low schedule) tariffs are supported; dynamic prices are only requested when the tariff type is `dynamic`. Both sensors can be used as price entities in the Energy Dashboard.
+
+### Device-specific (updated every 10 s)
+
+All live device values come from one call to `/v3/users/{smId}/data/stream`. Devices are named after their Solar Manager tag, otherwise after their model.
+
+| Device | Sensors |
+|--------|---------|
+| Inverter | Power, Total Production (lifetime, kWh) |
+| Smart meter | Power (+ import / − export), Total Grid Import, Total Grid Export (lifetime, kWh) |
+| Battery | Power (+ charge / − discharge), State of Charge, Total Charged (lifetime, kWh) |
+| Car charger | Power, Total Charged (lifetime, kWh), Target Current, Target Phases |
+| Appliance (e.g. dishwasher) | Status, Remaining Time |
+| Heat pump, water heater, smart plug, switch, V2X | Power, Temperature (where reported) |
+
+A sensor is only created when the API reports the value for your device (a counter of `-1` means "not available"). Lifetime counters never decrease, so a bad reading cannot be counted twice in the Energy Dashboard.
 
 ---
 
 ## Control Entities
 
-### Select (mode control)
+All controls use `PUT /v1|v2/control/<type>/{deviceId}` as documented in the [API spec](https://external-web.solar-manager.ch/swagger). Selects show the **real** mode reported by the device (`devices[].mode`), not the last option chosen in Home Assistant.
 
 | Entity | Options |
 |--------|---------|
-| Battery Mode | `auto`, `charge`, `discharge`, `idle` |
-| Inverter Mode | `auto`, `off`, `manual` |
-| Heat Pump Mode | `auto`, `on`, `off`, `boost` |
-| EV Charger Mode | `auto`, `fast`, `solar_only`, `off` |
-| V2X Mode | `auto`, `charge`, `discharge`, `idle` |
-| Water Heater Mode | `auto`, `on`, `off`, `boost` |
+| Battery Mode | Standard, Eco, Peak Shaving, Manual: Charge / Discharge / Off, Tariff Optimized, Standard (actively controlled), Aria |
+| Car charger Charging Mode | Always Charge, Solar Only, Solar & Optimized, Do Not Charge, Constant Current, Minimal & Solar, Min. Charge Quantity, Charging Target (SoC), Aria |
+| Inverter Power Limit (number) | 0–100 % active power limit (the inverter has no mode) |
+| Heat pump Mode | No Mode, On, Off, Solar Only, Solar & Tariff Optimized, No Control, Normal Operation, OEM 14, Aria |
+| Water heater Mode | On, Off, Solar Only, Solar & Tariff Optimized, No Control, Eco, Aria |
+| V2X Mode | Always Charge, Solar Optimized, Solar & Tariff Optimized, Manual: Charge / Discharge / Off, Charging Target (SoC) |
+| Car charging system Mode | Maximum Performance, Optimized, No Charging |
 
-### Switches
+Smart plugs and switches appear as switch entities (on = mode 1, off = mode 2); their state is read back from `switchState`.
 
-Smart plugs and switch devices appear as HA switch entities and can be toggled on/off.
+Devices and switches that the API no longer reports are removed from Home Assistant at startup.
 
 ---
 
@@ -130,6 +144,8 @@ After installation, go to **Settings → Dashboards → Energy** and map the sen
 | Battery charge | `sensor.solar_manager_daily_battery_charged` |
 | Battery discharge | `sensor.solar_manager_daily_battery_discharged` |
 | Home consumption | `sensor.solar_manager_daily_consumption` |
+
+Alternatively use the lifetime counters of the smart meter (Total Grid Import / Export) for grid consumption and return, and the Purchase / Feed-in Tariff sensors as prices.
 
 ---
 
