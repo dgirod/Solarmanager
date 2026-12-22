@@ -1,158 +1,146 @@
-# Solar Manager — Home Assistant Integration
+# ☀️ Solar Manager for Home Assistant
 
-[![HACS Badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![GitHub Release](https://img.shields.io/github/release/dgirod/Solarmanager.svg)](https://github.com/dgirod/Solarmanager/releases)
 [![License](https://img.shields.io/github/license/dgirod/Solarmanager.svg)](LICENSE)
 
-Home Assistant integration for the **Solar Manager** smart energy management system (solarmanager.ch). Install via HACS.
+See your solar system, battery and home energy in Home Assistant, and control your devices, all from your **[Solar Manager](https://www.solarmanager.ch)** account.
 
 ---
 
-## Features
+## ✨ What you get
 
-- **~40–80 sensors** depending on your installation
-- Real-time data updated every **10 seconds**
-- Daily energy statistics updated every **5 minutes**
-- PV production forecast for today and tomorrow
-- Per-device sensors (inverter, battery, heat pump, EV charger, V2X, smart plugs, water heater)
-- **Control entities**: set operating modes for battery, inverter, heat pump, EV charger, water heater
-- **Smart plug and switch** control
-- Full **Energy Dashboard** integration
-- German and English translations
-- No external Python dependencies
+- ⚡ **Live data every 10 seconds:** solar production, consumption, battery and grid
+- 📊 **Daily totals** ready for the Home Assistant **Energy Dashboard**
+- 🔌 **Your devices** appear automatically: inverter, battery, heat pump, EV charger, smart plugs, water heater
+- 🎛️ **Control** battery, heat pump, EV charger and more, right from Home Assistant
+- 🌤️ **PV forecast** for the rest of today and for tomorrow
+- 🇩🇪 🇬🇧 German and English
 
 ---
 
-## Installation via HACS
+## 📦 Installation
 
-1. Open HACS in your Home Assistant instance.
-2. Go to **Integrations** → click the three-dot menu → **Custom repositories**.
-3. Add `https://github.com/dgirod/Solarmanager` as category **Integration**.
-4. Click **Download** on the Solar Manager card.
-5. Restart Home Assistant.
-6. Go to **Settings → Devices & Services → Add Integration** and search for **Solar Manager**.
+1. In Home Assistant, open **Settings → Marketplace**.
+2. Search for **Solar Manager** and click **Download**.
+3. **Restart** Home Assistant.
+
+> Can't find it? Add `https://github.com/dgirod/Solarmanager` as a custom repository (type **Integration**) in the Marketplace, then search again.
 
 ---
 
-## Configuration
+## ⚙️ Setup
 
-You will need:
+1. Go to **Settings → Devices & Services → Add Integration**.
+2. Search for **Solar Manager**.
+3. Enter your login details:
 
-| Field | Description |
-|-------|-------------|
-| **Name** | A friendly name for this integration |
-| **E-Mail** | Your solarmanager.ch login e-mail |
+| Field | Where to find it |
+|-------|------------------|
+| **E-Mail** | Your solarmanager.ch login |
 | **Password** | Your solarmanager.ch password |
-| **Smart Manager ID (SMID)** | Found in solarmanager.ch → Settings (format: `SM-XXXXXX`) |
+| **Smart Manager ID (SMID)** | solarmanager.ch → Settings (looks like `SM-123456`) |
+
+That's it. Your sensors and devices appear within a few seconds. 🎉
 
 ---
 
-## Sensors
+## 🔋 Energy Dashboard
 
-### Real-time (updated every 10 s)
-
-| Sensor | Description | Unit |
-|--------|-------------|------|
-| PV Generation | Current solar production | W |
-| Power Consumption | Current total consumption | W |
-| Battery Power | Charge (+) / Discharge (−) | W |
-| Grid Power | Import (+) / Export (−) | W |
-| Grid Import Power | Grid consumption only | W |
-| Grid Export Power | Grid feed-in only | W |
-| Self Consumption Power | Solar used directly | W |
-| Battery State of Charge | Battery level | % |
-
-### Daily Statistics (updated every 5 min)
-
-| Sensor | Description | Unit |
-|--------|-------------|------|
-| Daily PV Production | Total solar produced today | Wh |
-| Daily Consumption | Total energy consumed today | Wh |
-| Daily Self Consumption | Solar used directly today | Wh |
-| Daily Grid Feed-In | Exported to grid today | Wh |
-| Daily Grid Purchase | Imported from grid today | Wh |
-| Daily Battery Charged | Battery charged today | Wh |
-| Daily Battery Discharged | Battery discharged today | Wh |
-| Self Consumption Rate | % of solar used directly | % |
-| Autarchy Degree | % of consumption from solar | % |
-
-The daily counters reset at **local midnight**. Within a day they never decrease: if the API returns a lower value (incomplete data, a temporary `0`), the last value is kept, so the Energy Dashboard cannot count energy twice. Each counter carries a `counter_date` attribute with the day its value belongs to; the value survives a Home Assistant restart. Costs and feed-in compensation are not provided by the Solar Manager API; set a fixed price in the Home Assistant Energy dashboard instead.
-
-### Forecast (updated every 30 min)
-
-| Sensor | Description | Unit |
-|--------|-------------|------|
-| PV Forecast Today | Expected production today | Wh |
-| PV Forecast Tomorrow | Expected production tomorrow | Wh |
-
-### Device-specific (dynamic, updated every 30 s)
-
-Sensors are automatically created for each device registered in your Solar Manager gateway:
-- **Inverter**: power, voltage, frequency
-- **Battery**: power, voltage, current, temperature, SoC
-- **Heat pump**: power, temperature
-- **EV charger**: power, session energy, status
-- **V2X charger**: power, vehicle SoC
-- **Smart plug**: power, energy, switch state
-- **Water heater**: temperature, power
-- **Consumption meter**: power, energy
-
----
-
-## Control Entities
-
-### Select (mode control)
-
-| Entity | Options |
-|--------|---------|
-| Battery Mode | `auto`, `charge`, `discharge`, `idle` |
-| Inverter Mode | `auto`, `off`, `manual` |
-| Heat Pump Mode | `auto`, `on`, `off`, `boost` |
-| EV Charger Mode | `auto`, `fast`, `solar_only`, `off` |
-| V2X Mode | `auto`, `charge`, `discharge`, `idle` |
-| Water Heater Mode | `auto`, `on`, `off`, `boost` |
-
-### Switches
-
-Smart plugs and switch devices appear as HA switch entities and can be toggled on/off.
-
----
-
-## Energy Dashboard Setup
-
-After installation, go to **Settings → Dashboards → Energy** and map the sensors:
+Open **Settings → Dashboards → Energy** and select these sensors:
 
 | Dashboard slot | Sensor |
 |----------------|--------|
-| Solar production | `sensor.solar_manager_daily_pv_production` |
-| Grid consumption | `sensor.solar_manager_daily_grid_purchase` |
-| Grid return | `sensor.solar_manager_daily_grid_feed_in` |
-| Battery charge | `sensor.solar_manager_daily_battery_charged` |
-| Battery discharge | `sensor.solar_manager_daily_battery_discharged` |
-| Home consumption | `sensor.solar_manager_daily_consumption` |
+| Solar production | Daily PV Production |
+| Grid consumption | Daily Grid Purchase |
+| Return to grid | Daily Grid Feed-In |
+| Battery charge | Daily Battery Charged |
+| Battery discharge | Daily Battery Discharged |
+
+> 💡 Electricity prices are not provided by Solar Manager. Enter a fixed price in the Energy Dashboard instead.
 
 ---
 
-## Troubleshooting
+## 📋 All entities
 
-**"Cannot connect" error during setup**
-- Verify your internet connection.
-- Check that the solarmanager.ch cloud is reachable.
+<details>
+<summary><b>Live sensors</b> (every 10 seconds)</summary>
 
-**"Invalid auth" error**
-- Double-check your e-mail address, password, and SMID.
-- The SMID typically looks like `SM-123456` — find it in the solarmanager.ch web UI under Settings.
+| Sensor | Unit |
+|--------|------|
+| PV Generation | W |
+| Power Consumption | W |
+| Battery Power (charge + / discharge −) | W |
+| Battery Charge Power / Discharge Power | W |
+| Grid Power (import + / export −) | W |
+| Grid Import Power / Grid Export Power | W |
+| Self Consumption Power | W |
+| Battery State of Charge | % |
 
-**Missing device sensors**
-- Device-specific sensors only appear if devices are registered and active in your Solar Manager gateway.
-- Check the HA logs (`Settings → System → Logs`) for details.
+</details>
+
+<details>
+<summary><b>Daily totals</b> (every 5 minutes)</summary>
+
+| Sensor | Unit |
+|--------|------|
+| Daily PV Production | Wh |
+| Daily Consumption | Wh |
+| Daily Self Consumption | Wh |
+| Daily Grid Feed-In | Wh |
+| Daily Grid Purchase | Wh |
+| Daily Battery Charged / Discharged | Wh |
+| Self Consumption Rate | % |
+| Autarchy Degree | % |
+
+The totals reset at midnight and never go down during the day, so the Energy Dashboard never counts anything twice.
+
+</details>
+
+<details>
+<summary><b>PV forecast</b> (every 30 minutes)</summary>
+
+| Sensor | Unit |
+|--------|------|
+| PV Forecast Today (rest of the day from now) | Wh |
+| PV Forecast Tomorrow | Wh |
+
+</details>
+
+<details>
+<summary><b>Devices</b> (every 30 seconds)</summary>
+
+Every device in your Solar Manager gets its own sensors, for example power, temperature, state of charge or charging status.
+
+</details>
+
+<details>
+<summary><b>Controls</b></summary>
+
+| Entity | Options |
+|--------|---------|
+| Battery Mode | auto, charge, discharge, idle |
+| Inverter Mode | auto, off, manual |
+| Heat Pump Mode | auto, on, off, boost |
+| EV Charger Mode | Always Charge, Solar Only, Solar & Optimized, Minimal & Solar, Constant Current, Min. Charge Quantity, Do Not Charge |
+| V2X Mode | auto, charge, discharge, idle |
+| Water Heater Mode | auto, on, off, boost |
+| Smart plugs & switches | on / off |
+
+</details>
 
 ---
 
-## License
+## 🛠️ Problems?
 
-MIT — see [LICENSE](LICENSE) for details.
+| Message | What to do |
+|---------|------------|
+| **Cannot connect** | Check your internet connection and that solarmanager.ch is reachable. |
+| **Invalid auth** | Check e-mail, password and SMID (`SM-123456`). |
+| **A device is missing** | Only devices that are active in your Solar Manager show up. Look at **Settings → System → Logs**. |
 
-## Credits
+Still stuck? [Open an issue](https://github.com/dgirod/Solarmanager/issues) and attach the diagnostics file:
+**Settings → Devices & Services → Solar Manager → ⋮ → Download diagnostics**. Logins and personal data are removed automatically. Please have a quick look at the file before you share it.
 
-Inspired by [goir/ha-solarmanager-ch](https://github.com/goir/ha-solarmanager-ch). API: [solar-manager.ch](https://external-web.solar-manager.ch/swagger).
+---
+
+MIT License · Inspired by [goir/ha-solarmanager-ch](https://github.com/goir/ha-solarmanager-ch) · Not an official Solar Manager product
