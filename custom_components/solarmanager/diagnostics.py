@@ -17,16 +17,26 @@ from .const import CONF_SMART_MANAGER_ID, DOMAIN, VERSION
 
 REDACTED = "**REDACTED**"
 
-# Keys whose value is always removed (compared lower-case, without _ and -)
-_REDACT_KEYS = {
-    "email", "mail", "username", "user", "password", "pass", "token",
-    "smid", "smartmanagerid", "gatewayid", "serial", "serialnumber", "sn",
-    "mac", "macaddress", "ip", "ipaddress", "host", "hostname", "url",
-    "firstname", "lastname", "fullname", "owner", "installer", "phone",
-    "address", "street", "city", "zip", "zipcode", "postalcode", "country",
-    "lat", "latitude", "lon", "lng", "longitude", "location", "coordinates",
-    "apikey", "secret", "accesstoken", "refreshtoken", "ssid",
+# The device list contains logins and tokens of third-party clouds (e.g. the
+# wallbox vendor) under unpredictable names. Text is therefore removed by
+# default and only kept for these harmless keys.
+# All keys are compared lower-case, without _ and -.
+_SAFE_TEXT_KEYS = {
+    "id", "type", "devicetype", "devicegroup", "devicecategory", "category",
+    "name", "tag", "signal", "status", "state", "errors", "mode",
+    "chargingmode", "batterymode", "unit", "currency", "tarifftype",
+    "timestamp", "time", "date", "from", "to", "start", "end", "period",
+    "createdat", "updatedat", "lastupdate", "day",
 }
+
+# If a key contains one of these, its value is removed whatever its type
+_SENSITIVE_PARTS = (
+    "pass", "pwd", "token", "secret", "credential", "auth", "apikey", "pin",
+    "code", "login", "user", "mail", "phone", "account", "smid", "gatewayid",
+    "smartmanagerid", "serial", "mac", "ssid", "host", "url", "address",
+    "street", "city", "zip", "postal", "latitude", "longitude", "coordinate",
+    "location", "owner", "installer", "firstname", "lastname",
+)
 
 # Long lists (time series) are shortened to keep the file readable;
 # short ones such as the device list are kept complete
@@ -38,25 +48,44 @@ def _norm(key: str) -> str:
     return key.lower().replace("_", "").replace("-", "")
 
 
-def _scrub(value: Any, secrets: list[str]) -> Any:
-    """Recursively remove private data from an API response."""
+def _is_sensitive(key: str) -> bool:
+    return key in ("ip", "sn", "lat", "lng", "lon") or any(
+        part in key for part in _SENSITIVE_PARTS
+    )
+
+
+def _hide_secrets(text: str, secrets: list[str]) -> str:
+    """Remove the known credentials of this entry from a text."""
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, REDACTED)
+    return text
+
+
+def _scrub(value: Any, secrets: list[str], key: str = "") -> Any:
+    """Recursively remove private data from an API response.
+
+    Numbers and booleans are kept, text only for keys in _SAFE_TEXT_KEYS.
+    """
     if isinstance(value, dict):
-        return {
-            k: REDACTED if _norm(str(k)) in _REDACT_KEYS else _scrub(v, secrets)
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
+        result: dict[str, Any] = {}
+        for raw_key, item in value.items():
+            name = _norm(str(raw_key))
+            result[_hide_secrets(str(raw_key), secrets)] = (
+                REDACTED if _is_sensitive(name) else _scrub(item, secrets, name)
+            )
+        return result
+    if isinstance(value, (list, tuple)):
         if len(value) <= _LONG_LIST:
-            return [_scrub(v, secrets) for v in value]
-        items = [_scrub(v, secrets) for v in value[:_MAX_LIST_ITEMS]]
+            return [_scrub(v, secrets, key) for v in value]
+        items = [_scrub(v, secrets, key) for v in value[:_MAX_LIST_ITEMS]]
         items.append(f"... {len(value) - _MAX_LIST_ITEMS} more items omitted")
         return items
-    if isinstance(value, str):
-        for secret in secrets:
-            if secret:
-                value = value.replace(secret, REDACTED)
+    if value is None or isinstance(value, (bool, int, float)):
         return value
-    return value
+    if isinstance(value, str) and key in _SAFE_TEXT_KEYS:
+        return _hide_secrets(value, secrets)
+    return REDACTED
 
 
 async def _fetch(
@@ -70,9 +99,9 @@ async def _fetch(
         # pylint: disable-next=protected-access
         return _scrub(await client._get(path, params), secrets)
     except SolarManagerApiError as err:
-        return {"error": _scrub(str(err), secrets)}
+        return {"error": _hide_secrets(str(err), secrets)}
     except Exception as err:  # noqa: BLE001 - diagnostics must never fail
-        return {"error": f"{type(err).__name__}: {_scrub(str(err), secrets)}"}
+        return {"error": f"{type(err).__name__}: {_hide_secrets(str(err), secrets)}"}
 
 
 async def async_get_config_entry_diagnostics(
@@ -96,7 +125,7 @@ async def async_get_config_entry_diagnostics(
         raw_sensors = await client.get_sensors()
     except SolarManagerApiError as err:
         raw_sensors = []
-        sensors_result: Any = {"error": _scrub(str(err), secrets)}
+        sensors_result: Any = {"error": _hide_secrets(str(err), secrets)}
     else:
         sensors_result = _scrub(raw_sensors, secrets)
 
@@ -123,7 +152,7 @@ async def async_get_config_entry_diagnostics(
         if not sensor_id:
             continue
         devices[sensor_id] = {
-            "type": sensor.get("type"),
+            "type": _scrub(sensor.get("type"), secrets, "type"),
             "stream_sensor": await _fetch(
                 client, f"/v1/stream/sensor/{smid}/{sensor_id}", secrets
             ),

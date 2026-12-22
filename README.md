@@ -138,7 +138,8 @@ Every device in your Solar Manager gets its own sensors, for example power, temp
 | **Invalid auth** | Check e-mail, password and SMID (`SM-123456`). |
 | **A device is missing** | Only devices that are active in your Solar Manager show up. Look at **Settings → System → Logs**. |
 
-Still stuck? [Open an issue](https://github.com/dgirod/Solarmanager/issues).
+Still stuck? [Open an issue](https://github.com/dgirod/Solarmanager/issues) and attach the diagnostics file:
+**Settings → Devices & Services → Solar Manager → ⋮ → Download diagnostics**. Logins and personal data are removed automatically. Please have a quick look at the file before you share it.
 
 ---
 
