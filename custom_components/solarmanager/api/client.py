@@ -243,8 +243,10 @@ class SolarManagerClient:
                         status=resp.status,
                     )
                 return await resp.json()
-        except aiohttp.ClientError as exc:
-            raise SolarManagerApiError(f"Network error for {url}: {exc}") from exc
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise SolarManagerApiError(
+                f"Network error for {url}: {exc or type(exc).__name__}"
+            ) from exc
 
     async def _put(self, path: str, data: dict[str, Any]) -> Any:
         url = f"{API_BASE_URL}{path}"
@@ -263,5 +265,7 @@ class SolarManagerClient:
                     return await resp.json()
                 except Exception:
                     return {}
-        except aiohttp.ClientError as exc:
-            raise SolarManagerApiError(f"Network error for {url}: {exc}") from exc
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise SolarManagerApiError(
+                f"Network error for {url}: {exc or type(exc).__name__}"
+            ) from exc

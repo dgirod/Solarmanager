@@ -7,6 +7,7 @@ from datetime import date
 from typing import Any
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
@@ -737,7 +738,7 @@ class SolarManagerDeviceSensor(CoordinatorEntity, SensorEntity):
         return attrs or None
 
 
-class SolarManagerLifetimeCounterSensor(SolarManagerDeviceSensor, RestoreEntity):
+class SolarManagerLifetimeCounterSensor(SolarManagerDeviceSensor, RestoreSensor):
     """Lifetime energy counter (``iWhTotal``/``eWhTotal``, Wh).
 
     Never decreases: a missing value, ``-1`` or a lower reading keeps the
@@ -748,9 +749,11 @@ class SolarManagerLifetimeCounterSensor(SolarManagerDeviceSensor, RestoreEntity)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        if (last := await self.async_get_last_state()) is not None:
+        # Restore the native value (Wh). The state itself is in the display
+        # unit (kWh) and would look like a drop by a factor of 1000.
+        if (last := await self.async_get_last_sensor_data()) is not None:
             try:
-                self._last = float(last.state)
+                self._last = float(last.native_value)
             except (TypeError, ValueError):
                 self._last = None
 

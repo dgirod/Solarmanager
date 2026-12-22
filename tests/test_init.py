@@ -1,16 +1,22 @@
 """Set up the integration in Home Assistant against a mocked API."""
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+import json
+from copy import deepcopy
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    mock_restore_cache_with_extra_data,
+)
 
-from custom_components.solarmanager.api.client import SolarManagerApiError
+from custom_components.solarmanager.api.client import SolarManagerApiError, SolarManagerClient
 from custom_components.solarmanager.const import DOMAIN
+from custom_components.solarmanager.diagnostics import async_get_config_entry_diagnostics
 
 from .conftest import BAT, CAR, DISH, INV, METER, V3_DEVICES, V3_STREAM, V3_TARIFFS
 
@@ -41,7 +47,7 @@ async def _setup(hass: HomeAssistant, client):
     entry = MockConfigEntry(
         domain=DOMAIN,
         entry_id="ENTRY",
-        data={"name": "Solar Manager", "username": "u", "password": "p", "smid": "SM1"},
+        data={"name": "Solar Manager", "username": "me@example.com", "password": "pw-123", "smid": "SM1"},
     )
     entry.add_to_hass(hass)
     # Leftovers of earlier versions: an orphaned "Switches" device + switch,
@@ -149,3 +155,57 @@ async def test_v1_fallback(hass: HomeAssistant):
     }
     await _setup(hass, client)
     assert _state_by_uid(hass, "sensor", f"{INV}_currentPower").state == "500"
+
+
+async def test_lifetime_counter_restores_native_unit(hass: HomeAssistant):
+    """The state is shown in kWh, but the restored value must be in Wh."""
+    ent_reg = er.async_get(hass)
+    client = _client_mock()
+    entry = await _setup(hass, client)
+    entity_id = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{METER}_iWhTotal")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    mock_restore_cache_with_extra_data(
+        hass,
+        [(State(entity_id, "10300"), {"native_value": 10300000, "native_unit_of_measurement": "Wh"})],
+    )
+    # The first reading after the restart is lower than the restored one
+    stream = deepcopy(V3_STREAM)
+    client.get_data_stream.return_value = stream
+    with patch("custom_components.solarmanager.SolarManagerClient", return_value=client):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert float(hass.states.get(entity_id).state) == pytest.approx(10300)
+
+
+async def test_timeout_becomes_api_error():
+    session = MagicMock()
+    session.get.side_effect = TimeoutError()
+    session.put.side_effect = TimeoutError()
+    client = SolarManagerClient(session, "u", "p", "SM1")
+    with pytest.raises(SolarManagerApiError):
+        await client.get_data_stream()
+    with pytest.raises(SolarManagerApiError):
+        await client.set_ev_charger_mode(CAR, 1)
+
+
+async def test_diagnostics_contain_no_secrets(hass: HomeAssistant):
+    client = _client_mock()
+    client.get_sensors.return_value = V3_DEVICES
+
+    async def _get(path, params=None):
+        if path.endswith("/devices"):
+            return V3_DEVICES
+        if path.endswith("/data/stream"):
+            return V3_STREAM
+        raise SolarManagerApiError(f"API error 404 for https://x{path}", status=404)
+
+    client._get.side_effect = _get
+    entry = await _setup(hass, client)
+    result = await async_get_config_entry_diagnostics(hass, entry)
+    text = json.dumps(result)
+    assert "SECRET" not in text
+    assert "someone" not in text
+    assert not any(s in text for s in ("SM1", "me@example.com", "pw-123"))
+    assert result["api"]["v3_stream"]["devices"][0]["power"] == 731
+    assert result["api"]["v3_devices"][2]["data"]["chargingMode"] == 0
+    assert result["api"]["v3_devices"][2]["deviceKey"] == "easee Home"
