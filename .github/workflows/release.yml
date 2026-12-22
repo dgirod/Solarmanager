@@ -1,0 +1,49 @@
+name: Release
+
+# Publishes a GitHub release when a new version reaches main.
+# The version comes from manifest.json, the text from release_notes/v<version>.md.
+# If the release already exists, nothing happens.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - custom_components/solarmanager/manifest.json
+      - release_notes/**
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  release:
+    name: Publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version custom_components/solarmanager/manifest.json)
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version in manifest.json: $version"; exit 1
+          fi
+          tag="v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists, nothing to do."; exit 0
+          fi
+          if ! grep -qxF "VERSION = \"$version\"" custom_components/solarmanager/const.py; then
+            echo "::error::VERSION in const.py does not match $version"; exit 1
+          fi
+          notes="release_notes/$tag.md"
+          if ! [ -s "$notes" ]; then
+            echo "::error::Release notes missing: $notes"; exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$tag" --notes-file "$notes" --latest
