@@ -11,8 +11,9 @@ See your solar system, battery and home energy in Home Assistant, and control yo
 
 - ⚡ **Live data every 10 seconds:** solar production, consumption, battery and grid
 - 📊 **Daily totals** ready for the Home Assistant **Energy Dashboard**
-- 🔌 **Your devices** appear automatically: inverter, battery, heat pump, EV charger, smart plugs, water heater
+- 🔌 **Your devices** appear automatically: inverter, battery, heat pump, EV charger, smart meter, smart plugs, water heater, appliances
 - 🎛️ **Control** battery, heat pump, EV charger and more, right from Home Assistant
+- 💰 **Electricity prices:** purchase and feed-in tariff from your Solar Manager account
 - 🌤️ **PV forecast** for the rest of today and for tomorrow
 - 🇩🇪 🇬🇧 German and English
 
@@ -56,7 +57,7 @@ Open **Settings → Dashboards → Energy** and select these sensors:
 | Battery charge | Daily Battery Charged |
 | Battery discharge | Daily Battery Discharged |
 
-> 💡 Electricity prices are not provided by Solar Manager. Enter a fixed price in the Energy Dashboard instead.
+> 💡 For costs, use the **Purchase Tariff** and **Feed-in Tariff** sensors as price entities. They show the prices stored in your Solar Manager account.
 
 ---
 
@@ -107,23 +108,47 @@ The totals reset at midnight and never go down during the day, so the Energy Das
 </details>
 
 <details>
-<summary><b>Devices</b> (every 30 seconds)</summary>
+<summary><b>Tariffs</b> (every 15 minutes)</summary>
 
-Every device in your Solar Manager gets its own sensors, for example power, temperature, state of charge or charging status.
+| Sensor | Unit |
+|--------|------|
+| Purchase Tariff | CHF/kWh (your Home Assistant currency) |
+| Feed-in Tariff | CHF/kWh (your Home Assistant currency) |
+
+Fixed, high/low and dynamic tariffs are supported. A separate winter schedule is not evaluated yet.
+
+</details>
+
+<details>
+<summary><b>Devices</b> (every 10 seconds)</summary>
+
+| Device | Sensors |
+|--------|---------|
+| Inverter | Power, Total Production |
+| Smart meter | Power (import + / export −), Total Grid Import, Total Grid Export |
+| Battery | Power (charge + / discharge −), State of Charge, Total Charged |
+| EV charger | Power, Total Charged, Target Current, Target Phases |
+| Appliance (e.g. dishwasher) | Status, Remaining Time |
+| Heat pump, water heater, smart plug, switch, V2X | Power, Temperature |
+
+A sensor only appears if Solar Manager provides the value for your device. Devices that no longer exist in Solar Manager are removed when Home Assistant starts.
 
 </details>
 
 <details>
 <summary><b>Controls</b></summary>
 
+The selection always shows the mode your device is really in.
+
 | Entity | Options |
 |--------|---------|
-| Battery Mode | auto, charge, discharge, idle |
-| Inverter Mode | auto, off, manual |
-| Heat Pump Mode | auto, on, off, boost |
-| EV Charger Mode | Always Charge, Solar Only, Solar & Optimized, Minimal & Solar, Constant Current, Min. Charge Quantity, Do Not Charge |
-| V2X Mode | auto, charge, discharge, idle |
-| Water Heater Mode | auto, on, off, boost |
+| Battery Mode | Standard, Eco, Peak Shaving, Manual: Charge / Discharge / Off, Tariff Optimized, Standard (actively controlled), Aria |
+| EV charger: Charging Mode | Always Charge, Solar Only, Solar & Optimized, Do Not Charge, Constant Current, Minimal & Solar, Min. Charge Quantity, Charging Target (SoC), Aria |
+| Inverter: Power Limit | 0–100 % (lower values reduce your solar production) |
+| Heat pump: Mode | No Mode, On, Off, Solar Only, Solar & Tariff Optimized, No Control, Normal Operation, OEM 14, Aria |
+| Water heater: Mode | On, Off, Solar Only, Solar & Tariff Optimized, No Control, Eco, Aria |
+| V2X: Mode | Always Charge, Solar Optimized, Solar & Tariff Optimized, Manual: Charge / Discharge / Off, Charging Target (SoC) |
+| Car charging system: Charging Mode | Maximum Performance, Optimized, No Charging |
 | Smart plugs & switches | on / off |
 
 </details>

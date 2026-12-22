@@ -39,6 +39,10 @@ def today_range() -> DayRange:
 class SolarManagerApiError(Exception):
     """Raised when an API request fails."""
 
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 class SolarManagerAuthError(SolarManagerApiError):
     """Raised on authentication failure (401/403)."""
@@ -60,8 +64,18 @@ class SolarManagerClient:
     # Public read methods
     # ------------------------------------------------------------------
 
+    async def get_data_stream(self) -> dict[str, Any]:
+        """Real-time data (v3): gateway totals plus ``devices[]`` per device.
+
+        One call replaces the deprecated v1 gateway and per-sensor streams.
+        Every device carries ``power``, and where available ``soc``, ``mode``,
+        ``switchState``, ``iWhTotal``/``eWhTotal`` (lifetime counters, Wh),
+        ``targetPercent``, ``temperature``, ...
+        """
+        return await self._get(f"/v3/users/{self._smid}/data/stream")
+
     async def get_gateway_stream(self) -> dict[str, Any]:
-        """Real-time gateway data: PV, consumption, battery, grid."""
+        """Real-time gateway data (v1, deprecated; fallback only)."""
         return await self._get(f"/v1/stream/gateway/{self._smid}")
 
     async def get_statistics(self, day_range: DayRange | None = None) -> dict[str, Any]:
@@ -73,26 +87,45 @@ class SolarManagerClient:
         )
 
     async def get_forecast(self) -> dict[str, Any]:
-        """PV production forecast (today & tomorrow)."""
-        return await self._get(f"/v1/forecast/gateways/{self._smid}")
+        """PV production forecast (v3): ``data[]{t, pW, pWmin, pWmax}``."""
+        return await self._get(f"/v3/users/{self._smid}/data/forecast")
 
-    async def get_tariff(self) -> dict[str, Any]:
-        """Current energy tariffs."""
-        return await self._get(f"/v1/tariff/gateways/{self._smid}")
+    async def get_tariffs(self) -> dict[str, Any]:
+        """Purchase and feed-in tariffs (v3): ``{purchase: {...}, feedIn: {...}}``."""
+        return await self._get(f"/v3/users/{self._smid}/tariffs")
 
-    async def get_tariff_dynamic(self) -> dict[str, Any]:
-        """Current dynamic tariffs."""
-        return await self._get(f"/v1/tariff/gateways/{self._smid}/dynamic")
+    async def get_tariff_dynamic(self, tariff_type: str = "purchase") -> dict[str, Any]:
+        """Dynamic prices (v3). Answers HTTP 400 if the user has none."""
+        return await self._get(
+            f"/v3/users/{self._smid}/tariff/dynamic",
+            params={"type": tariff_type, "resolutionMinutes": "15"},
+        )
+
+    async def get_devices(self) -> list[dict[str, Any]]:
+        """All devices of the gateway (v3).
+
+        Note: each device's ``data`` holds its full configuration, which can
+        include cloud logins and passwords. Never log or expose it; the
+        coordinator keeps only the keys in ``SAFE_CONFIG_KEYS``.
+        """
+        result = await self._get(f"/v3/users/{self._smid}/devices")
+        if isinstance(result, list):
+            return result
+        return result.get("data") or result.get("devices") or []
 
     async def get_sensors(self) -> list[dict[str, Any]]:
-        """List of all sensors/devices registered on the gateway."""
+        """All devices (v1, deprecated; fallback only). Same secrets caveat."""
         result = await self._get(f"/v1/info/sensors/{self._smid}")
         if isinstance(result, list):
             return result
         return result.get("sensors", [])
 
     async def get_sensor_stream(self, sensor_id: str) -> dict[str, Any]:
-        """Real-time data for a specific sensor/device."""
+        """Real-time data for one device (v1). Values are nested under ``data``.
+
+        Only used for appliances: ``homeApplianceStatus`` and ``remainingTime``
+        are not part of the v3 stream.
+        """
         return await self._get(f"/v1/stream/sensor/{self._smid}/{sensor_id}")
 
     async def get_daily_energy(self, day_range: DayRange | None = None) -> dict[str, Any]:
@@ -122,60 +155,63 @@ class SolarManagerClient:
                     totals[key] += float(val)
         return totals
 
-    async def get_strings(self) -> list[dict[str, Any]]:
-        """PV string information."""
-        result = await self._get(f"/v1/info/strings/{self._smid}")
-        if isinstance(result, list):
-            return result
-        return result.get("strings", [])
-
     async def get_overview(self) -> dict[str, Any]:
         """Gateway overview information."""
         return await self._get(f"/v1/info/gateway/{self._smid}")
 
     # ------------------------------------------------------------------
     # Public control methods
+    # All are PUT /v1|v2/control/<type>/{sensorId} with numeric values,
+    # as documented in the official API spec (1.106.3).
     # ------------------------------------------------------------------
 
-    async def set_battery_mode(self, mode: str, smid: str | None = None) -> None:
-        """Set battery operating mode."""
-        await self._put("/v1/control/battery/mode", {"smId": smid or self._smid, "mode": mode})
+    async def set_battery_mode(
+        self, device_id: str, battery_mode: int, manual_mode: int | None = None
+    ) -> None:
+        """Set the battery mode (0-6); ``manual_mode`` 0-2 is used with mode 3."""
+        body: dict[str, Any] = {"batteryMode": battery_mode}
+        if manual_mode is not None:
+            body["batteryManualMode"] = manual_mode
+        await self._put(f"/v2/control/battery/{device_id}", body)
 
-    async def set_inverter_mode(self, mode: str, smid: str | None = None) -> None:
-        """Set inverter operating mode."""
-        await self._put("/v1/control/inverter/mode", {"smId": smid or self._smid, "mode": mode})
+    async def set_inverter_power_limit(self, device_id: str, percent: int) -> None:
+        """Limit the inverter's active power to 0-100 %."""
+        await self._put(f"/v1/control/inverter/{device_id}", {"activePowerLimit": percent})
 
-    async def set_heatpump_mode(self, device_id: str, mode: str) -> None:
-        """Set heat pump operating mode."""
-        await self._put("/v1/control/heatpump/mode", {"deviceId": device_id, "mode": mode})
+    async def set_heatpump_mode(self, device_id: str, mode: int) -> None:
+        """Set the heat pump mode (0-8)."""
+        await self._put(f"/v1/control/heat-pump/{device_id}", {"heatPumpChargingMode": mode})
 
     async def set_ev_charger_mode(self, device_id: str, charging_mode: int) -> None:
-        """Set EV charger charging mode.
-
-        charging_mode integers (from API spec):
-          0 = Fast Charge
-          1 = Solar Only
-          2 = Solar & tariff optimized
-          3 = Do Not Charge
-          5 = Minimal & Solar
-        """
+        """Set the car charger mode (0-8)."""
         await self._put(f"/v1/control/car-charger/{device_id}", {"chargingMode": charging_mode})
 
-    async def set_v2x_mode(self, device_id: str, mode: str) -> None:
-        """Set V2X car charger operating mode."""
-        await self._put("/v1/control/v2x-car-charger/mode", {"deviceId": device_id, "mode": mode})
+    async def set_car_charging_system_mode(self, device_id: str, mode: int) -> None:
+        """Set the car charging system mode (0-2)."""
+        await self._put(
+            f"/v1/control/car-charging-system/{device_id}", {"carChargingSystemMode": mode}
+        )
 
-    async def set_water_heater_mode(self, device_id: str, mode: str) -> None:
-        """Set water heater operating mode."""
-        await self._put("/v1/control/water-heater/mode", {"deviceId": device_id, "mode": mode})
+    async def set_v2x_mode(
+        self, device_id: str, mode: int, manual_mode: int | None = None
+    ) -> None:
+        """Set the V2X mode (0-4); ``manual_mode`` 0-2 is used with mode 3."""
+        body: dict[str, Any] = {"v2xChargingMode": mode}
+        if manual_mode is not None:
+            body["v2xManualMode"] = manual_mode
+        await self._put(f"/v2/control/v2x/{device_id}", body)
 
-    async def set_smart_plug_mode(self, device_id: str, mode: str) -> None:
-        """Turn smart plug on/off."""
-        await self._put("/v1/control/smart-plug/mode", {"deviceId": device_id, "mode": mode})
+    async def set_water_heater_mode(self, device_id: str, mode: int) -> None:
+        """Set the water heater mode (1-7)."""
+        await self._put(f"/v1/control/water-heater/{device_id}", {"waterHeaterMode": mode})
 
-    async def set_switch_mode(self, device_id: str, mode: str) -> None:
-        """Toggle a switch device."""
-        await self._put("/v1/control/switch/mode", {"deviceId": device_id, "mode": mode})
+    async def set_smart_plug_mode(self, device_id: str, mode: int) -> None:
+        """Set a smart plug's mode (1 on, 2 off, 3-5 automatic modes)."""
+        await self._put(f"/v1/control/smart-plug/{device_id}", {"chargingMode": mode})
+
+    async def set_switch_mode(self, device_id: str, mode: int) -> None:
+        """Set a switch's mode (1 on, 2 off, 3-5 automatic modes)."""
+        await self._put(f"/v1/control/switch/{device_id}", {"chargingMode": mode})
 
     # ------------------------------------------------------------------
     # Validation helper
@@ -203,11 +239,14 @@ class SolarManagerClient:
                 if not resp.ok:
                     text = await resp.text()
                     raise SolarManagerApiError(
-                        f"API error {resp.status} for {url}: {text[:200]}"
+                        f"API error {resp.status} for {url}: {text[:200]}",
+                        status=resp.status,
                     )
                 return await resp.json()
-        except aiohttp.ClientError as exc:
-            raise SolarManagerApiError(f"Network error for {url}: {exc}") from exc
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise SolarManagerApiError(
+                f"Network error for {url}: {exc or type(exc).__name__}"
+            ) from exc
 
     async def _put(self, path: str, data: dict[str, Any]) -> Any:
         url = f"{API_BASE_URL}{path}"
@@ -219,11 +258,14 @@ class SolarManagerClient:
                 if not resp.ok:
                     text = await resp.text()
                     raise SolarManagerApiError(
-                        f"API error {resp.status} for {url}: {text[:200]}"
+                        f"API error {resp.status} for {url}: {text[:200]}",
+                        status=resp.status,
                     )
                 try:
                     return await resp.json()
                 except Exception:
                     return {}
-        except aiohttp.ClientError as exc:
-            raise SolarManagerApiError(f"Network error for {url}: {exc}") from exc
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            raise SolarManagerApiError(
+                f"Network error for {url}: {exc or type(exc).__name__}"
+            ) from exc

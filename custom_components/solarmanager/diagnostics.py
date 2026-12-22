@@ -26,7 +26,8 @@ _SAFE_TEXT_KEYS = {
     "name", "tag", "signal", "status", "state", "errors", "mode",
     "chargingmode", "batterymode", "unit", "currency", "tarifftype",
     "timestamp", "time", "date", "from", "to", "start", "end", "period",
-    "createdat", "updatedat", "lastupdate", "day",
+    "createdat", "updatedat", "lastupdate", "day", "t", "devicekey", "model",
+    "rawtype", "source", "fromtime", "tariffoption", "activetariff",
 }
 
 # If a key contains one of these, its value is removed whatever its type
@@ -130,6 +131,12 @@ async def async_get_config_entry_diagnostics(
         sensors_result = _scrub(raw_sensors, secrets)
 
     api: dict[str, Any] = {
+        # v3: used by the integration
+        "v3_stream": await _fetch(client, f"/v3/users/{smid}/data/stream", secrets),
+        "v3_devices": await _fetch(client, f"/v3/users/{smid}/devices", secrets),
+        "v3_tariffs": await _fetch(client, f"/v3/users/{smid}/tariffs", secrets),
+        "v3_forecast": await _fetch(client, f"/v3/users/{smid}/data/forecast", secrets),
+        # v1: fallback and extra information
         "info_sensors": sensors_result,
         "stream_gateway": await _fetch(client, f"/v1/stream/gateway/{smid}", secrets),
         "info_gateway": await _fetch(client, f"/v1/info/gateway/{smid}", secrets),

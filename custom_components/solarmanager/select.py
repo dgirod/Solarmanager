@@ -1,181 +1,231 @@
-"""Select platform for Solar Manager — control operating modes."""
+"""Select platform for Solar Manager: operating modes of devices.
+
+Every select shows the device's *real* mode, read back from ``devices[].mode``
+of the v3 data stream (fallback: the mode stored in the device
+configuration), and sets it via ``PUT /v1|v2/control/<type>/{sensorId}``.
+"""
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
-from typing import Callable, Awaitable
+from typing import Any, Awaitable, Callable
 
 from homeassistant.components.select import SelectEntity, SelectEntityDescription
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .api.client import SolarManagerClient, SolarManagerApiError
+from .api.client import SolarManagerApiError, SolarManagerClient
 from .const import (
+    BATTERY_MODE_MAP,
+    CAR_CHARGING_SYSTEM_MODE_MAP,
     DOMAIN,
-    BATTERY_MODES,
-    INVERTER_MODES,
-    HEATPUMP_MODES,
-    EV_CHARGER_MODES,
     EV_CHARGER_MODE_MAP,
-    V2X_MODES,
-    WATER_HEATER_MODES,
+    HEATPUMP_MODE_MAP,
+    TYPE_BATTERY,
+    TYPE_CAR_CHARGER,
+    TYPE_CAR_CHARGING_SYSTEM,
+    TYPE_HEAT_PUMP,
+    TYPE_V2X,
+    TYPE_WATER_HEATER,
+    V2X_MODE_MAP,
+    WATER_HEATER_MODE_MAP,
 )
+from .coordinator import SolarManagerRealtimeCoordinator, SolarManagerSensorCoordinator
+from .helpers import device_info, live_values
 
 _LOGGER = logging.getLogger(__name__)
 
+# How long a newly selected option is shown before the stream confirms it.
+PENDING_SECONDS = 90
 
-@dataclass(frozen=True, kw_only=True)
-class SolarManagerSelectDescription(SelectEntityDescription):
-    """Select entity description including the API call to make."""
-    options: list[str]
-    set_fn: Callable[[SolarManagerClient, str], Awaitable[None]] | None = None
+# Mode value as stored by the API: int, or (mode, manual sub-mode)
+ModeValue = Any
 
 
-GATEWAY_SELECT_DESCRIPTIONS: tuple[SolarManagerSelectDescription, ...] = (
-    SolarManagerSelectDescription(
-        key="battery_mode",
-        name="Battery Mode",
-        icon="mdi:battery-charging-medium",
-        options=BATTERY_MODES,
-        set_fn=lambda client, mode: client.set_battery_mode(mode),
+@dataclass(frozen=True)
+class ModeSpec:
+    """How one device type's mode is shown, read back and set."""
+
+    suffix: str                 # unique_id suffix (kept from earlier versions)
+    name: str
+    icon: str
+    options: dict[str, ModeValue]
+    config_key: str             # mode key in the device configuration
+    manual_key: str | None      # sub-mode key for "manual" (battery, V2X)
+    set_fn: Callable[[SolarManagerClient, str, ModeValue], Awaitable[None]]
+
+
+def _with_manual(fn):
+    """Adapter for modes that are (mode, manual sub-mode) tuples."""
+    return lambda c, dev_id, value: fn(c, dev_id, value[0], value[1])
+
+
+MODE_SPECS: dict[str, ModeSpec] = {
+    TYPE_BATTERY: ModeSpec(
+        "battery_mode", "Battery Mode", "mdi:battery-charging-medium",
+        BATTERY_MODE_MAP, "batteryMode", "batteryManualMode",
+        _with_manual(lambda c, d, m, s: c.set_battery_mode(d, m, s)),
     ),
-    SolarManagerSelectDescription(
-        key="inverter_mode",
-        name="Inverter Mode",
-        icon="mdi:solar-power-variant",
-        options=INVERTER_MODES,
-        set_fn=lambda client, mode: client.set_inverter_mode(mode),
+    TYPE_CAR_CHARGER: ModeSpec(
+        "ev_mode", "Charging Mode", "mdi:ev-station",
+        EV_CHARGER_MODE_MAP, "chargingMode", None,
+        lambda c, d, v: c.set_ev_charger_mode(d, v),
     ),
-)
+    TYPE_CAR_CHARGING_SYSTEM: ModeSpec(
+        "charging_system_mode", "Charging Mode", "mdi:ev-station",
+        CAR_CHARGING_SYSTEM_MODE_MAP, "carChargingSystemMode", None,
+        lambda c, d, v: c.set_car_charging_system_mode(d, v),
+    ),
+    TYPE_V2X: ModeSpec(
+        "v2x_mode", "Mode", "mdi:car-electric",
+        V2X_MODE_MAP, "v2xChargingMode", "v2xManualMode",
+        _with_manual(lambda c, d, m, s: c.set_v2x_mode(d, m, s)),
+    ),
+    TYPE_HEAT_PUMP: ModeSpec(
+        "heatpump_mode", "Mode", "mdi:heat-pump",
+        HEATPUMP_MODE_MAP, "heatPumpChargingMode", None,
+        lambda c, d, v: c.set_heatpump_mode(d, v),
+    ),
+    TYPE_WATER_HEATER: ModeSpec(
+        "water_heater_mode", "Mode", "mdi:water-boiler",
+        WATER_HEATER_MODE_MAP, "waterHeaterMode", None,
+        lambda c, d, v: c.set_water_heater_mode(d, v),
+    ),
+}
+
+
+def option_for(spec: ModeSpec, mode: Any, manual: Any) -> str | None:
+    """Translate the API's numeric mode back into an option label."""
+    try:
+        mode = int(mode)
+    except (TypeError, ValueError):
+        return None
+    for label, value in spec.options.items():
+        if isinstance(value, tuple):
+            if value[0] != mode:
+                continue
+            if value[1] is None:
+                return label
+            try:
+                if manual is not None and int(manual) == value[1]:
+                    return label
+            except (TypeError, ValueError):
+                pass
+        elif value == mode:
+            return label
+    return None
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    """Set up Solar Manager select entities from a config entry."""
+    """Set up one mode select per controllable device."""
     data = hass.data[DOMAIN][entry.entry_id]
     client: SolarManagerClient = data["client"]
-    smid: str = data["smid"]
-
-    device_info = DeviceInfo(
-        identifiers={(DOMAIN, entry.entry_id)},
-        name=f"Solar Manager {smid}",
-        manufacturer="Solar Manager AG",
-        model="Solar Manager Gateway",
-        configuration_url="https://solarmanager.ch",
-    )
+    realtime: SolarManagerRealtimeCoordinator = data["realtime"]
+    devices: SolarManagerSensorCoordinator = data["sensors"]
 
     entities: list[SelectEntity] = []
-
-    # Gateway-level selects (battery, inverter)
-    for desc in GATEWAY_SELECT_DESCRIPTIONS:
+    first_battery = True
+    for device in devices.data or []:
+        spec = MODE_SPECS.get(device["type"])
+        if spec is None:
+            continue
+        unique_id = f"{entry.entry_id}_{device['_id']}_{spec.suffix}"
+        if device["type"] == TYPE_BATTERY and first_battery:
+            # Before 1.1.0 the battery select lived on the gateway with this
+            # unique_id; keep it for the first battery (same entity_id).
+            unique_id = f"{entry.entry_id}_battery_mode"
+            first_battery = False
         entities.append(
-            SolarManagerSelectEntity(client, desc, device_info, entry.entry_id)
+            SolarManagerModeSelect(
+                realtime, devices, client, spec, device["_id"], unique_id,
+                device_info(entry.entry_id, device),
+            )
         )
-
-    # Device-specific selects built from sensor coordinator data
-    sensor_coord = data["sensors"]
-    for sensor in (sensor_coord.data or []):
-        sensor_id = sensor.get("_id") or sensor.get("id", "")
-        sensor_name = sensor.get("name") or sensor.get("type", sensor_id)
-        sensor_type = (sensor.get("type") or "").lower()
-
-        dev_info = DeviceInfo(
-            identifiers={(DOMAIN, f"{entry.entry_id}_{sensor_id}")},
-            name=sensor_name,
-            manufacturer="Solar Manager AG",
-            model=sensor.get("type", "Device"),
-        )
-
-        if "heatpump" in sensor_type:
-            entities.append(SolarManagerSelectEntity(
-                client,
-                SolarManagerSelectDescription(
-                    key=f"{sensor_id}_heatpump_mode",
-                    name=f"{sensor_name} Mode",
-                    icon="mdi:heat-pump",
-                    options=HEATPUMP_MODES,
-                    set_fn=lambda c, m, sid=sensor_id: c.set_heatpump_mode(sid, m),
-                ),
-                dev_info, entry.entry_id,
-            ))
-
-        elif "ev" in sensor_type or "car_charger" in sensor_type or "charger" in sensor_type or "ladestation" in sensor_type or "car charging" in sensor_type or "charging" in sensor_type:
-            entities.append(SolarManagerSelectEntity(
-                client,
-                SolarManagerSelectDescription(
-                    key=f"{sensor_id}_ev_mode",
-                    name=f"{sensor_name} Charging Mode",
-                    icon="mdi:ev-station",
-                    options=EV_CHARGER_MODES,
-                    set_fn=lambda c, m, sid=sensor_id: c.set_ev_charger_mode(
-                        sid, EV_CHARGER_MODE_MAP[m]
-                    ),
-                ),
-                dev_info, entry.entry_id,
-            ))
-
-        elif "v2x" in sensor_type:
-            entities.append(SolarManagerSelectEntity(
-                client,
-                SolarManagerSelectDescription(
-                    key=f"{sensor_id}_v2x_mode",
-                    name=f"{sensor_name} Mode",
-                    icon="mdi:car-electric",
-                    options=V2X_MODES,
-                    set_fn=lambda c, m, sid=sensor_id: c.set_v2x_mode(sid, m),
-                ),
-                dev_info, entry.entry_id,
-            ))
-
-        elif "water_heater" in sensor_type or "waterheater" in sensor_type:
-            entities.append(SolarManagerSelectEntity(
-                client,
-                SolarManagerSelectDescription(
-                    key=f"{sensor_id}_water_heater_mode",
-                    name=f"{sensor_name} Mode",
-                    icon="mdi:water-boiler",
-                    options=WATER_HEATER_MODES,
-                    set_fn=lambda c, m, sid=sensor_id: c.set_water_heater_mode(sid, m),
-                ),
-                dev_info, entry.entry_id,
-            ))
 
     async_add_entities(entities)
 
 
-class SolarManagerSelectEntity(SelectEntity):
-    """Represents a Solar Manager operating mode selector."""
+class SolarManagerModeSelect(CoordinatorEntity, SelectEntity):
+    """Operating mode of one device, read back from the live stream."""
 
     _attr_has_entity_name = True
 
     def __init__(
         self,
+        realtime: SolarManagerRealtimeCoordinator,
+        devices: SolarManagerSensorCoordinator,
         client: SolarManagerClient,
-        description: SolarManagerSelectDescription,
-        device_info: DeviceInfo,
-        entry_id: str,
+        spec: ModeSpec,
+        device_id: str,
+        unique_id: str,
+        dev_info: DeviceInfo,
     ) -> None:
-        self.entity_description = description
+        super().__init__(realtime)
+        self._devices = devices
         self._client = client
-        self._device_info = device_info
-        self._attr_unique_id = f"{entry_id}_{description.key}"
-        self._attr_options = description.options
-        self._attr_current_option = description.options[0]  # default: first option
+        self._spec = spec
+        self._device_id = device_id
+        self._device_info = dev_info
+        self.entity_description = SelectEntityDescription(
+            key=spec.suffix, name=spec.name, icon=spec.icon
+        )
+        self._attr_unique_id = unique_id
+        self._attr_options = list(spec.options)
+        self._pending: tuple[str, float] | None = None
 
     @property
     def device_info(self) -> DeviceInfo:
         return self._device_info
 
+    def _config(self) -> dict[str, Any]:
+        for device in self._devices.data or []:
+            if device["_id"] == self._device_id:
+                return device.get("config") or {}
+        return {}
+
+    def _actual_option(self) -> str | None:
+        live = live_values(self.coordinator.data, self._device_id)
+        config = self._config()
+        mode = live.get("mode")
+        if mode is None:
+            mode = config.get(self._spec.config_key)
+        manual = live.get(self._spec.manual_key) if self._spec.manual_key else None
+        if manual is None and self._spec.manual_key:
+            manual = config.get(self._spec.manual_key)
+        return option_for(self._spec, mode, manual)
+
+    @property
+    def current_option(self) -> str | None:
+        actual = self._actual_option()
+        if self._pending is not None:
+            option, since = self._pending
+            if actual == option or time.monotonic() - since > PENDING_SECONDS:
+                self._pending = None
+            else:
+                return option
+        return actual
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        live = live_values(self.coordinator.data, self._device_id)
+        mode = live.get("mode", self._config().get(self._spec.config_key))
+        return {"mode_value": mode} if mode is not None else None
+
     async def async_select_option(self, option: str) -> None:
-        """Change the selected option via API."""
-        if self.entity_description.set_fn is None:
-            return
+        """Send the selected mode to the API."""
+        value = self._spec.options[option]
         try:
-            await self.entity_description.set_fn(self._client, option)
-            self._attr_current_option = option
-            self.async_write_ha_state()
+            await self._spec.set_fn(self._client, self._device_id, value)
         except SolarManagerApiError as err:
-            _LOGGER.error("Failed to set %s to %s: %s", self.entity_description.key, option, err)
+            raise HomeAssistantError(
+                f"Could not set {self.entity_id} to {option}: {err}"
+            ) from err
+        self._pending = (option, time.monotonic())
+        self.async_write_ha_state()

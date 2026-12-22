@@ -62,3 +62,21 @@ def guard_daily_counter(
     if value < last_value:
         return GuardResult(last_value, last_day, held=True)
     return GuardResult(value, raw_day, held=False)
+
+
+def guard_lifetime_counter(raw: float | int | str | None, last: float | None) -> float | None:
+    """Return the value a lifetime ``total_increasing`` counter should report.
+
+    The API sends ``-1`` when a counter is not available. A missing,
+    negative or lower value keeps the last one: a lifetime meter never
+    resets, and a single bad reading must not be counted as a reset.
+    """
+    try:
+        value = float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        value = None
+    if value is None or value < 0:
+        return last
+    if last is not None and value < last:
+        return last
+    return value
