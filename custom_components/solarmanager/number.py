@@ -11,7 +11,7 @@ from typing import Any
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -20,7 +20,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .api.client import SolarManagerApiError, SolarManagerClient
 from .const import DOMAIN, TYPE_INVERTER
 from .coordinator import SolarManagerRealtimeCoordinator
-from .helpers import device_info, live_values
+from .helpers import PendingValue, device_info, live_values
 
 
 async def async_setup_entry(
@@ -64,14 +64,24 @@ class SolarManagerInverterLimit(CoordinatorEntity, NumberEntity):
         self._device_id = device["_id"]
         self._device_info = dev_info
         self._attr_unique_id = f"{entry_id}_{self._device_id}_power_limit"
+        self._pending = PendingValue()
 
     @property
     def device_info(self) -> DeviceInfo:
         return self._device_info
 
+    def _actual_value(self) -> float | None:
+        return live_values(self.coordinator.data, self._device_id).get("targetPercent")
+
     @property
     def native_value(self) -> float | None:
-        return live_values(self.coordinator.data, self._device_id).get("targetPercent")
+        return self._pending.value if self._pending.active else self._actual_value()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        if self.coordinator.last_update_success:
+            self._pending.resolve(self._actual_value())
+        super()._handle_coordinator_update()
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
@@ -81,8 +91,10 @@ class SolarManagerInverterLimit(CoordinatorEntity, NumberEntity):
         return {"limit_type": live["limitType"]}
 
     async def async_set_native_value(self, value: float) -> None:
+        percent = int(round(value))
         try:
-            await self._client.set_inverter_power_limit(self._device_id, int(round(value)))
+            await self._client.set_inverter_power_limit(self._device_id, percent)
         except SolarManagerApiError as err:
             raise HomeAssistantError(f"Could not set {self.entity_id}: {err}") from err
-        await self.coordinator.async_request_refresh()
+        self._pending.start(percent)
+        self.async_write_ha_state()

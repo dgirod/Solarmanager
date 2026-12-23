@@ -147,7 +147,7 @@ def _async_remove_stale_entries(
         sensor_id = ids[0][len(prefix):] if ids[0].startswith(prefix) else ids[0]
         if sensor_id not in known:
             _LOGGER.info("Removing device %s, no longer reported by the API", device.name)
-            dev_reg.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+            dev_reg.async_remove_device(device.id)
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:

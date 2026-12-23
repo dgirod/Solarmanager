@@ -44,5 +44,16 @@
       "cannot_connect": "Unable to reach the Solar Manager cloud.",
       "unknown": "An unexpected error occurred."
     }
+  },
+  "entity": {
+    "sensor": {
+      "appliance_status": {
+        "state": {
+          "running": "Running",
+          "not_running": "Not running",
+          "other": "Other"
+        }
+      }
+    }
   }
 }

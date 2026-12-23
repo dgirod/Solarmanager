@@ -44,5 +44,16 @@
       "cannot_connect": "Verbindung zur Solar Manager Cloud nicht möglich.",
       "unknown": "Unerwarteter Fehler. Details findest du in den Home Assistant-Logs."
     }
+  },
+  "entity": {
+    "sensor": {
+      "appliance_status": {
+        "state": {
+          "running": "Läuft",
+          "not_running": "Läuft nicht",
+          "other": "Anderer Status"
+        }
+      }
+    }
   }
 }

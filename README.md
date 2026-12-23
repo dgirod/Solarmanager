@@ -128,7 +128,7 @@ Fixed, high/low and dynamic tariffs are supported. A separate winter schedule is
 | Smart meter | Power (import + / export −), Total Grid Import, Total Grid Export |
 | Battery | Power (charge + / discharge −), State of Charge, Total Charged |
 | EV charger | Power, Total Charged, Target Current, Target Phases |
-| Appliance (e.g. dishwasher) | Status, Remaining Time |
+| Appliance (e.g. dishwasher) | Status (running / not running), Remaining Time |
 | Heat pump, water heater, smart plug, switch, V2X | Power, Temperature |
 
 A sensor only appears if Solar Manager provides the value for your device. Devices that no longer exist in Solar Manager are removed when Home Assistant starts.
