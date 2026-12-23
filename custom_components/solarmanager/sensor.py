@@ -28,6 +28,9 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
+    APPLIANCE_STATUS_MAP,
+    APPLIANCE_STATUS_OPTIONS,
+    APPLIANCE_STATUS_OTHER,
     DOMAIN,
     TYPE_APPLIANCE,
     TYPE_BATTERY,
@@ -454,10 +457,13 @@ def _build_device_sensor_entities(
             ))
 
         if dev_type == TYPE_APPLIANCE:
-            entities.append(SolarManagerApplianceSensor(
+            entities.append(SolarManagerApplianceStatusSensor(
                 devices_coord, dev_id, "homeApplianceStatus",
                 SolarManagerSensorDescription(
                     key=f"{dev_id}_status", name="Status", icon="mdi:dishwasher",
+                    translation_key="appliance_status",
+                    device_class=SensorDeviceClass.ENUM,
+                    options=APPLIANCE_STATUS_OPTIONS,
                 ), info,
             ))
             entities.append(SolarManagerApplianceSensor(
@@ -793,3 +799,19 @@ class SolarManagerApplianceSensor(CoordinatorEntity, SensorEntity):
             if device["_id"] == self._device_id:
                 return (device.get("status") or {}).get(self._field)
         return None
+
+
+class SolarManagerApplianceStatusSensor(SolarManagerApplianceSensor):
+    """Appliance status as text; the API's number is kept as an attribute."""
+
+    @property
+    def native_value(self) -> str | None:
+        code = super().native_value
+        if code is None:
+            return None
+        return APPLIANCE_STATUS_MAP.get(code, APPLIANCE_STATUS_OTHER)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        code = super().native_value
+        return {"status_code": code} if code is not None else None

@@ -90,7 +90,9 @@ async def test_setup_entities(hass: HomeAssistant):
     assert float(_state_by_uid(hass, "sensor", f"{METER}_eWhTotal").state) == pytest.approx(14059.88)
     assert er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{INV}_iWhTotal") is None
     # Appliance
-    assert _state_by_uid(hass, "sensor", f"{DISH}_homeApplianceStatus").state == "2"
+    dish = _state_by_uid(hass, "sensor", f"{DISH}_homeApplianceStatus")
+    assert dish.state == "not_running"
+    assert dish.attributes["status_code"] == 2
     # Gateway values from the v3 stream under the old keys
     assert _state_by_uid(hass, "sensor", "ENTRY_currentPvGeneration").state == "731"
     assert _state_by_uid(hass, "sensor", "ENTRY_gridImportPower").state == "498"
@@ -111,11 +113,12 @@ async def test_setup_entities(hass: HomeAssistant):
     ent_reg = er.async_get(hass)
     assert ent_reg.async_get_entity_id("switch", DOMAIN, f"ENTRY_{ORPHAN}_switch") is None
     assert ent_reg.async_get_entity_id("select", DOMAIN, "ENTRY_inverter_mode") is None
-    assert dr.async_get(hass).async_get_device({(DOMAIN, f"ENTRY_{ORPHAN}")}) is None
+    devices = dr.async_entries_for_config_entry(dr.async_get(hass), "ENTRY")
+    assert all((DOMAIN, f"ENTRY_{ORPHAN}") not in d.identifiers for d in devices)
     assert hass.states.async_entity_ids("switch") == []
 
     # Device names come from the tag / model
-    names = {d.name for d in dr.async_entries_for_config_entry(dr.async_get(hass), "ENTRY")}
+    names = {d.name for d in devices}
     assert {"Solar-Batterie", "Auto-Ladestation", "Huawei SUN2000", "Huawei SM", "Miele Dishwasher"} <= names
 
     # No secret from the device configuration ends up in any state
@@ -144,6 +147,97 @@ async def test_controls_use_documented_paths(hass: HomeAssistant):
         "number", "set_value", {"entity_id": inv, "value": 70}, blocking=True
     )
     client.set_inverter_power_limit.assert_awaited_once_with(INV, 70)
+
+
+def _stream(device_id, **values):
+    stream = deepcopy(V3_STREAM)
+    next(d for d in stream["devices"] if d["_id"] == device_id).update(values)
+    return stream
+
+
+async def _poll(hass, client, stream):
+    client.get_data_stream.return_value = stream
+    await hass.data[DOMAIN]["ENTRY"]["realtime"].async_refresh()
+    await hass.async_block_till_done()
+
+
+@pytest.fixture
+def clock():
+    with patch("custom_components.solarmanager.helpers.time.monotonic") as monotonic:
+        monotonic.return_value = 1000.0
+        yield monotonic
+
+
+async def test_mode_does_not_jump_back(hass: HomeAssistant, clock):
+    """Switching there and back quickly, as seen on a real plant.
+
+    The stream lags behind: when "Always Charge" is selected again it still
+    reports 0 from before, and only then 1 from the first command.
+    """
+    client = _client_mock()
+    await _setup(hass, client)
+    car = er.async_get(hass).async_get_entity_id("select", DOMAIN, f"ENTRY_{CAR}_ev_mode")
+
+    async def select(option):
+        await hass.services.async_call(
+            "select", "select_option", {"entity_id": car, "option": option}, blocking=True
+        )
+
+    await select("Solar Only")
+    clock.return_value += 8
+    await select("Always Charge")
+    assert hass.states.get(car).state == "Always Charge"
+    for seconds, mode in ((2, 0), (3, 1), (10, 0), (10, 0)):
+        clock.return_value += seconds
+        await _poll(hass, client, _stream(CAR, mode=mode))
+        assert hass.states.get(car).state == "Always Charge"
+
+    # Confirmed: a change made elsewhere (e.g. in the app) shows immediately
+    clock.return_value += 10
+    await _poll(hass, client, _stream(CAR, mode=3))
+    assert hass.states.get(car).state == "Do Not Charge"
+
+
+async def test_unconfirmed_mode_expires(hass: HomeAssistant, clock):
+    client = _client_mock()
+    await _setup(hass, client)
+    car = er.async_get(hass).async_get_entity_id("select", DOMAIN, f"ENTRY_{CAR}_ev_mode")
+    await hass.services.async_call(
+        "select", "select_option", {"entity_id": car, "option": "Solar Only"}, blocking=True
+    )
+    clock.return_value += 91
+    await _poll(hass, client, V3_STREAM)
+    assert hass.states.get(car).state == "Always Charge"
+
+
+async def test_power_limit_does_not_jump_back(hass: HomeAssistant, clock):
+    client = _client_mock()
+    await _setup(hass, client)
+    inv = er.async_get(hass).async_get_entity_id("number", DOMAIN, f"ENTRY_{INV}_power_limit")
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": inv, "value": 70}, blocking=True
+    )
+    assert float(hass.states.get(inv).state) == 70
+    for seconds, percent in ((2, 100), (10, 70), (10, 70)):
+        clock.return_value += seconds
+        await _poll(hass, client, _stream(INV, targetPercent=percent))
+        assert float(hass.states.get(inv).state) == 70
+    clock.return_value += 10
+    await _poll(hass, client, _stream(INV, targetPercent=100))
+    assert float(hass.states.get(inv).state) == 100
+
+
+@pytest.mark.parametrize(
+    ("code", "state"),
+    [(4, "running"), (5, "not_running"), (3, "other"), (None, "unknown")],
+)
+async def test_appliance_status(hass: HomeAssistant, code, state):
+    client = _client_mock()
+    client.get_sensor_stream.return_value = {"data": {"homeApplianceStatus": code}}
+    await _setup(hass, client)
+    dish = _state_by_uid(hass, "sensor", f"{DISH}_homeApplianceStatus")
+    assert dish.state == state
+    assert dish.attributes.get("status_code") == code
 
 
 async def test_v1_fallback(hass: HomeAssistant):

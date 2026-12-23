@@ -7,13 +7,12 @@ configuration), and sets it via ``PUT /v1|v2/control/<type>/{sensorId}``.
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from homeassistant.components.select import SelectEntity, SelectEntityDescription
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -36,12 +35,9 @@ from .const import (
     WATER_HEATER_MODE_MAP,
 )
 from .coordinator import SolarManagerRealtimeCoordinator, SolarManagerSensorCoordinator
-from .helpers import device_info, live_values
+from .helpers import PendingValue, device_info, live_values
 
 _LOGGER = logging.getLogger(__name__)
-
-# How long a newly selected option is shown before the stream confirms it.
-PENDING_SECONDS = 90
 
 # Mode value as stored by the API: int, or (mode, manual sub-mode)
 ModeValue = Any
@@ -178,7 +174,7 @@ class SolarManagerModeSelect(CoordinatorEntity, SelectEntity):
         )
         self._attr_unique_id = unique_id
         self._attr_options = list(spec.options)
-        self._pending: tuple[str, float] | None = None
+        self._pending = PendingValue()
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -203,14 +199,13 @@ class SolarManagerModeSelect(CoordinatorEntity, SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        actual = self._actual_option()
-        if self._pending is not None:
-            option, since = self._pending
-            if actual == option or time.monotonic() - since > PENDING_SECONDS:
-                self._pending = None
-            else:
-                return option
-        return actual
+        return self._pending.value if self._pending.active else self._actual_option()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        if self.coordinator.last_update_success:
+            self._pending.resolve(self._actual_option())
+        super()._handle_coordinator_update()
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
@@ -227,5 +222,5 @@ class SolarManagerModeSelect(CoordinatorEntity, SelectEntity):
             raise HomeAssistantError(
                 f"Could not set {self.entity_id} to {option}: {err}"
             ) from err
-        self._pending = (option, time.monotonic())
+        self._pending.start(option)
         self.async_write_ha_state()

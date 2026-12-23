@@ -5,7 +5,7 @@ LOGGER: Logger = getLogger(__name__)
 
 NAME = "Solar Manager"
 DOMAIN = "solarmanager"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 ATTRIBUTION = "Data provided by solar-manager.ch"
 
 # Config entry keys
@@ -75,6 +75,28 @@ SAFE_CONFIG_KEYS = frozenset({
     "homeApplianceChargingMode",
     "intelligentStartTime",
 })
+
+# ---------------------------------------------------------------------------
+# Appliance status (homeApplianceStatus of the v1 per-device stream)
+# ---------------------------------------------------------------------------
+
+# The API does not document these codes, and they are not Miele's own codes.
+# Found by comparing with the Miele integration on a real dishwasher:
+# 4 while a program ran, 2 and 5 while the dishwasher was off. The difference
+# between 2 and 5 is unknown. All other codes are shown as "other".
+APPLIANCE_STATUS_RUNNING = "running"
+APPLIANCE_STATUS_NOT_RUNNING = "not_running"
+APPLIANCE_STATUS_OTHER = "other"
+APPLIANCE_STATUS_MAP: dict[int, str] = {
+    2: APPLIANCE_STATUS_NOT_RUNNING,
+    4: APPLIANCE_STATUS_RUNNING,
+    5: APPLIANCE_STATUS_NOT_RUNNING,
+}
+APPLIANCE_STATUS_OPTIONS = [
+    APPLIANCE_STATUS_RUNNING,
+    APPLIANCE_STATUS_NOT_RUNNING,
+    APPLIANCE_STATUS_OTHER,
+]
 
 # ---------------------------------------------------------------------------
 # Control modes (labels shown in HA → values sent to the API)
